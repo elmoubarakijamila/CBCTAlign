@@ -297,6 +297,7 @@ RegistrationResult RigidRegistration::align(
         registration->SetMetricSamplingPercentage(m_params.samplingPercentage);
 
 
+        registration->MetricSamplingReinitializeSeed(20260830);
         auto observer = RegistrationObserver::New();
         observer->SetRegistration(this);
         observer->SetOptimizer(optimizer);

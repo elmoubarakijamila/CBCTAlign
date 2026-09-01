@@ -12,6 +12,7 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QStatusBar>
 #include <QMenuBar>
@@ -31,6 +32,7 @@
 #include <QDialog>
 #include <QToolButton>
 #include <QKeyEvent>
+#include <cmath>
 
 
 
@@ -77,7 +79,8 @@ namespace CBCTAlign {
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
-    setWindowTitle("CBCTAlign — Spatio-Temporal CBCT Alignment");
+
+setWindowTitle("CBCTAlign — Longitudinal CBCT Alignment");
     resize(1400, 900);
 
 
@@ -187,19 +190,20 @@ void MainWindow::setupUI()
     sliceLayout->addWidget(new QLabel("Slice number:"));
     auto* sliceNumRow = new QHBoxLayout;
     m_sliderSliceNum = new QSlider(Qt::Horizontal);
-    m_sliderSliceNum->setRange(0, 49);
-    m_sliderSliceNum->setValue(25);
+    m_sliderSliceNum->setRange(0, 166);
+m_sliderSliceNum->setValue(83);
     m_sliderSliceNum->setTickPosition(QSlider::TicksBelow);
     m_sliderSliceNum->setTickInterval(5);
     m_spinSliceNum = new QSpinBox;
-    m_spinSliceNum->setRange(0, 49);
-    m_spinSliceNum->setValue(25);
+    m_spinSliceNum->setRange(0, 166);
+m_spinSliceNum->setValue(83);
     m_spinSliceNum->setPrefix("Slice ");
     sliceNumRow->addWidget(m_sliderSliceNum, 3);
     sliceNumRow->addWidget(m_spinSliceNum, 1);
     sliceLayout->addLayout(sliceNumRow);
 
-    m_lblSliceInfo = new QLabel("Slice 26/50 — d = 0.0 mm");
+   m_lblSliceInfo =
+    new QLabel("Slice 84/167");
     m_lblSliceInfo->setAlignment(Qt::AlignCenter);
     m_lblSliceInfo->setStyleSheet(
         "font-weight:bold; color:#4CAF50; font-size:12px; "
@@ -339,13 +343,17 @@ void MainWindow::createMenuBar()
 
 
     auto* mHelp = menuBar()->addMenu("&Help");
-    mHelp->addAction("About", [this]() {
-        QMessageBox::about(this, "CBCTAlign",
-            "CBCTAlign v2.0\n\n"
-            "Spatio-Temporal CBCT Alignment\n"
-            "Guided by Cephalometric Landmarks\n\n"
-            "MCAGPC Metric — SoftwareX 2026");
-    });
+
+mHelp->addAction("About", [this]() {
+    QMessageBox::about(
+        this,
+        "CBCTAlign",
+        "CBCTAlign v1.0\n\n"
+        "Landmark-Initialized Longitudinal CBCT Alignment\n"
+        "for Maxillofacial Bone-Regeneration Analysis\n\n"
+        "Open-source C++/Qt software"
+    );
+});
 }
 
 
@@ -604,7 +612,7 @@ void MainWindow::onDetectLandmarks()
     }
 
 
-    proc.waitForFinished(300000);
+    proc.waitForFinished(-1);
 
     QString output = proc.readAll();
     Logger::instance().info("ALI_CBCT output:\n" + output);
@@ -731,11 +739,10 @@ void MainWindow::onRunPipeline()
 
     std::vector<std::shared_ptr<CBCTVolume>> work;
     for (size_t i=0; i<m_volumes.size(); ++i) {
-        statusBar()->showMessage(QString("Resampling T%1...").arg(i));
+        statusBar()->showMessage(QString("Preparing T%1...").arg(i));
         auto c=std::make_shared<CBCTVolume>();
         c->setITKImage(m_volumes[i]->getITKImage());
         c->setName(m_volumes[i]->getName());
-        c->resampleIsotropic(0.3);
         work.push_back(c);
     }
 
@@ -753,12 +760,18 @@ void MainWindow::onRunPipeline()
 
     statusBar()->showMessage("Pipeline running...");
 
-    QString ref="Sella";
-    for (const auto& lm:m_manualLandmarks) {
-        if (lm.name=="Sella"||lm.abbreviation=="S") { ref="Sella"; break; }
-        if (lm.name=="Nasion"||lm.abbreviation=="N") ref="Nasion";
-    }
-    m_pipeline->runFullPipeline(QStringList(), m_currentOutputDir, ref, 0.0, 300, 25.0);
+    QString ref = "ANS";
+
+m_pipeline->runFullPipeline(
+    QStringList(),
+    m_currentOutputDir,
+    ref,
+    0.0,
+    167,
+    25.0
+);
+
+
 }
 
 void MainWindow::onPipelineProgress(int pct, const QString& msg)
@@ -793,9 +806,13 @@ void MainWindow::onSliceNumChanged(int value)
 {
     m_currentSliceNum = value;
     m_spinSliceNum->setValue(value);
-    double d = -25.0 + value * 50.0 / (m_numSlices - 1);
-    m_lblSliceInfo->setText(QString("Slice %1/%2 — d = %3 mm")
-        .arg(value+1).arg(m_numSlices).arg(d,0,'f',1));
+
+    m_lblSliceInfo->setText(
+        QString("Slice %1/%2")
+            .arg(value + 1)
+            .arg(m_numSlices)
+    );
+
     displayCurrentSlices();
 }
 
@@ -834,8 +851,8 @@ void MainWindow::scanResultsDirectory()
     }
     QDir first(QDir(m_resultsDir).filePath(m_timepointDirs[0]+"/Axial"));
     m_numSlices = first.entryList({"slice_*.png"}, QDir::Files).size();
-    if (m_numSlices==0) m_numSlices=50;
-
+    if (m_numSlices == 0)
+    m_numSlices = 167;
     m_sliderSliceNum->setRange(0, m_numSlices-1);
     m_spinSliceNum->setRange(0, m_numSlices-1);
 
@@ -1308,7 +1325,7 @@ void MainWindow::onDetectLandmarksRich()
             failedAll << QString("%1: process start failed").arg(tpName);
             continue;
         }
-        proc.waitForFinished(300000);
+        proc.waitForFinished(-1);
         QString output = proc.readAll();
         Logger::instance().info(QString("[%1] ALI_CBCT output:\n").arg(tpName) + output);
 
@@ -1538,7 +1555,6 @@ void MainWindow::onRunRegistration()
         auto c = std::make_shared<CBCTVolume>();
         c->setITKImage(m_volumes[i]->getITKImage());
         c->setName(m_volumes[i]->getName());
-        c->resampleIsotropic(0.3);
         work.push_back(c);
     }
 
@@ -1604,9 +1620,17 @@ void MainWindow::displayExtractionStep()
     auto* lblN = new QLabel("Slices per orientation:");
     lblN->setStyleSheet("font-size:13px; color:#666; border:none;");
     m_spinNumSlices = new QSpinBox;
-    m_spinNumSlices->setRange(1, 500);
-    m_spinNumSlices->setValue(300);
-    m_spinNumSlices->setStyleSheet("QSpinBox { font-size:14px; padding:4px; }");
+m_spinNumSlices->setRange(1, 1000);
+m_spinNumSlices->setValue(167);
+m_spinNumSlices->setReadOnly(true);
+
+m_spinNumSlices->setToolTip(
+    "Automatically derived from range and voxel spacing: "
+    "N = 2*round(range/spacing)+1"
+);
+
+m_spinNumSlices->setStyleSheet(
+    "QSpinBox { font-size:14px; padding:4px; }");
     rowN->addWidget(lblN);
     rowN->addWidget(m_spinNumSlices);
     rowN->addStretch();
@@ -1620,6 +1644,25 @@ void MainWindow::displayExtractionStep()
     m_spinRangeMm->setRange(1.0, 100.0);
     m_spinRangeMm->setSingleStep(1.0);
     m_spinRangeMm->setValue(25.0);
+connect(
+    m_spinRangeMm,
+    qOverload<double>(&QDoubleSpinBox::valueChanged),
+    this,
+    [this](double rangeMm)
+    {
+        constexpr double spacing = 0.3;
+
+        const int halfSteps =
+            static_cast<int>(
+                std::lround(rangeMm / spacing)
+            );
+
+        m_spinNumSlices->setValue(
+            2 * halfSteps + 1
+        );
+    }
+);
+
     m_spinRangeMm->setStyleSheet("QDoubleSpinBox { font-size:14px; padding:4px; }");
     rowR->addWidget(lblR);
     rowR->addWidget(m_spinRangeMm);
@@ -1696,7 +1739,10 @@ void MainWindow::onRunExtraction()
     if (m_extractionOutputDir.isEmpty()) return;
     rememberDir("lastOutputDir", m_extractionOutputDir);
 
-    const int nSlices = m_spinNumSlices ? m_spinNumSlices->value() : 50;
+    const int nSlices =
+    m_spinNumSlices
+        ? m_spinNumSlices->value()
+        : 167;
     const double rangeMm = m_spinRangeMm ? m_spinRangeMm->value() : 25.0;
 
     statusBar()->showMessage("Running slice extraction...");

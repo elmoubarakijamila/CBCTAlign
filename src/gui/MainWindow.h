@@ -136,8 +136,8 @@ private:
     QString     m_currentOutputDir;
     QString     m_resultsDir;
     QStringList m_timepointDirs;
-    int         m_currentSliceNum = 25;
-    int         m_numSlices = 50;
+    int         m_currentSliceNum = 83;
+int         m_numSlices = 167;
     bool        m_pipelineCompleted = false;
 };
 

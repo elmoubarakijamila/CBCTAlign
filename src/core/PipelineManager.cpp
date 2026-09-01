@@ -8,14 +8,223 @@
 #include <QPair>
 #include <QElapsedTimer>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QTextStream>
 #include <algorithm>
+#include <cmath>
+#include <QImage>
+#include <QRect>
+#include <QCoreApplication>
+#include <numeric>
+#include <limits>
 
 namespace CBCTAlign {
+
+// R2_R3_PATCH_V1_BEGIN
+namespace {
+
+const Landmark* findAnsLandmark(const std::vector<Landmark>& landmarks)
+{
+    for (const auto& lm : landmarks) {
+        if (lm.name.compare("ANS", Qt::CaseInsensitive) == 0 ||
+            lm.abbreviation.compare("AN", Qt::CaseInsensitive) == 0 ||
+            lm.abbreviation.compare("ANS", Qt::CaseInsensitive) == 0) {
+            return &lm;
+        }
+    }
+    return nullptr;
+}
+
+QRect contentBoundingRect(const QImage& input, int threshold = 8)
+{
+    if (input.isNull())
+        return QRect();
+
+    const QImage gray = input.convertToFormat(QImage::Format_Grayscale8);
+    int minX = gray.width();
+    int minY = gray.height();
+    int maxX = -1;
+    int maxY = -1;
+
+    for (int y = 0; y < gray.height(); ++y) {
+        const uchar* row = gray.constScanLine(y);
+        for (int x = 0; x < gray.width(); ++x) {
+            if (row[x] > threshold) {
+                minX = std::min(minX, x);
+                minY = std::min(minY, y);
+                maxX = std::max(maxX, x);
+                maxY = std::max(maxY, y);
+            }
+        }
+    }
+
+    if (maxX < minX || maxY < minY)
+        return QRect();
+
+    return QRect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+}
+
+Slice2D cropSlice2D(const Slice2D& input, const QRect& requested)
+{
+    const QRect bounds(0, 0, input.width, input.height);
+    const QRect rect = requested.intersected(bounds);
+
+    if (!rect.isValid() || rect.width() <= 0 || rect.height() <= 0)
+        return Slice2D{};
+
+    Slice2D output = input;
+    output.width = rect.width();
+    output.height = rect.height();
+    output.data.resize(
+        static_cast<size_t>(output.width) * output.height
+    );
+
+    for (int y = 0; y < output.height; ++y) {
+        for (int x = 0; x < output.width; ++x) {
+            const size_t srcIndex =
+                static_cast<size_t>(rect.y() + y) * input.width
+                + (rect.x() + x);
+            const size_t dstIndex =
+                static_cast<size_t>(y) * output.width + x;
+            output.data[dstIndex] = input.data[srcIndex];
+        }
+    }
+
+    return output;
+}
+
+double metricMean(const std::vector<double>& values)
+{
+    if (values.empty())
+        return 0.0;
+    return std::accumulate(values.begin(), values.end(), 0.0) / values.size();
+}
+
+double metricSampleSd(const std::vector<double>& values)
+{
+    if (values.size() < 2)
+        return 0.0;
+    const double mean = metricMean(values);
+    double sum = 0.0;
+    for (const double value : values) {
+        const double d = value - mean;
+        sum += d * d;
+    }
+    return std::sqrt(sum / static_cast<double>(values.size() - 1));
+}
+
+} // namespace
+// R2_R3_PATCH_V1_END
+
 
 PipelineManager::PipelineManager(QObject* parent)
     : QObject(parent)
 {
+}
+
+
+void PipelineManager::resetTimings()
+{
+    m_timingReport = TimingReport{};
+}
+
+bool PipelineManager::saveTimingsCsv(const QString& outputDir)
+{
+    qint64 registrationTotalMs = 0;
+    for (const qint64 ms : m_timingReport.registrationMs)
+        registrationTotalMs += ms;
+
+    m_timingReport.totalMs =
+        m_timingReport.preprocessingMs
+        + registrationTotalMs
+        + m_timingReport.extractionMs
+        + m_timingReport.outputMs
+        + m_timingReport.validationMs;
+
+    const QString csvPath = QDir(outputDir).filePath("timings.csv");
+    QFile file(csvPath);
+
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Logger::instance().error(
+            QString("Impossible d'ecrire le fichier de temps: %1")
+                .arg(csvPath));
+        return false;
+    }
+
+    QTextStream out(&file);
+    out << "stage,item,duration_ms,duration_s,details\n";
+
+    auto writeRow = [&out](const QString& stage,
+                           const QString& item,
+                           qint64 durationMs,
+                           const QString& details)
+    {
+        out << stage << ','
+            << item << ','
+            << durationMs << ','
+            << QString::number(durationMs / 1000.0, 'f', 3) << ','
+            << details << '\n';
+    };
+
+    for (size_t i = 0;
+         i < m_timingReport.preprocessingPerVolumeMs.size();
+         ++i) {
+        writeRow(
+            "preprocessing_volume",
+            QString("T%1").arg(i),
+            m_timingReport.preprocessingPerVolumeMs[i],
+            "resampling_0.3mm_plus_median_3x3x3");
+    }
+
+    writeRow(
+        "preprocessing_total",
+        "T0_to_T3",
+        m_timingReport.preprocessingMs,
+        "four_CBCT_volumes");
+
+    for (size_t i = 0; i < m_timingReport.registrationMs.size(); ++i) {
+        writeRow(
+            "registration",
+            QString("T%1_to_T0").arg(i + 1),
+            m_timingReport.registrationMs[i],
+            "rigid_optimization_plus_resampling_to_T0_grid");
+    }
+
+    writeRow(
+        "slice_extraction",
+        "all_timepoints",
+        m_timingReport.extractionMs,
+        QString("%1_slices").arg(m_timingReport.extractedSlices));
+
+    writeRow(
+        "normalization_and_export",
+        "all_timepoints",
+        m_timingReport.outputMs,
+        "common_FOV_plus_NIfTI_and_PNG_export");
+
+    writeRow(
+        "validation_metrics",
+        "all_timepoints",
+        m_timingReport.validationMs,
+        "landmark_and_MCAGPC_metrics");
+
+    writeRow(
+        "core_workflow_total",
+        "all_timepoints",
+        m_timingReport.totalMs,
+        "excludes_interactive_loading_and_optional_ALI_CBCT");
+
+    file.close();
+
+    Logger::instance().info(
+        QString("[TIMING] Rapport sauvegarde: %1").arg(csvPath));
+
+    Logger::instance().info(
+        QString("[TIMING] Temps total du workflow principal: %1 s")
+            .arg(m_timingReport.totalMs / 1000.0, 0, 'f', 3));
+
+    return true;
 }
 
 void PipelineManager::setManualLandmarks(const std::vector<Landmark>& landmarks)
@@ -66,7 +275,8 @@ void PipelineManager::setManualLandmarksMulti(
     }
 }
 
-void PipelineManager::setLoadedVolumes(const std::vector<std::shared_ptr<CBCTVolume>>& volumes)
+void PipelineManager::setLoadedVolumes(
+    const std::vector<std::shared_ptr<CBCTVolume>>& volumes)
 {
     m_volumes = volumes;
     m_volumesPreloaded = true;
@@ -74,7 +284,10 @@ void PipelineManager::setLoadedVolumes(const std::vector<std::shared_ptr<CBCTVol
     for (size_t i = 0; i < m_volumes.size(); ++i) {
         m_volumes[i]->setName(QString("T%1").arg(i));
     }
-    Logger::instance().info(QString("Pipeline: %1 volumes pre-charges").arg(m_volumes.size()));
+
+    Logger::instance().info(
+        QString("Pipeline: %1 volumes pre-charges")
+            .arg(m_volumes.size()));
 }
 
 
@@ -83,57 +296,23 @@ QString PipelineManager::findBestRefLandmark(const QString& requested) const
     if (m_landmarks.empty() || m_landmarks[0].empty())
         return requested;
 
-    const auto& lmsT0 = m_landmarks[0];
-
-
-    for (const auto& lm : lmsT0) {
+    for (const auto& lm : m_landmarks[0]) {
         if (lm.name.contains(requested, Qt::CaseInsensitive) ||
             lm.abbreviation.contains(requested, Qt::CaseInsensitive)) {
             return lm.name;
         }
     }
 
-
-    for (const auto& lm : lmsT0) {
-        if (lm.name == "ANS") {
-            Logger::instance().info("Utilisation de ANS comme point fixe (fallback)");
-            return "ANS";
-        }
-    }
+    Logger::instance().warning(
+        QString("Landmark demande '%1' introuvable dans T0")
+            .arg(requested)
+    );
 
 
-    for (const auto& lm : lmsT0) {
-        if (lm.name == "Sella" || lm.abbreviation == "S") {
-            return "Sella";
-        }
-    }
-
-
-    for (const auto& lm : lmsT0) {
-        if (lm.name == "Nasion" || lm.abbreviation == "N") {
-            return "Nasion";
-        }
-    }
-
-    return lmsT0[0].name;
+    return requested;
 }
 
-QString PipelineManager::getEffectiveRefLandmark() const
-{
-    if (m_landmarks.empty() || m_landmarks[0].empty())
-        return "Sella";
 
-
-    for (const auto& lm : m_landmarks[0]) {
-        if (lm.name == "Sella" || lm.abbreviation == "S")
-            return "Sella";
-    }
-    for (const auto& lm : m_landmarks[0]) {
-        if (lm.name == "Nasion" || lm.abbreviation == "N")
-            return "Nasion";
-    }
-    return m_landmarks[0][0].name;
-}
 
 
 
@@ -145,6 +324,7 @@ void PipelineManager::runFullPipeline(const QStringList& cbctPaths,
                                        double sliceRangeMm)
 {
     m_cancelled = false;
+    resetTimings();
     m_outputDir = outputDir;
     Logger::instance().info("========== DEMARRAGE PIPELINE ==========");
     Logger::instance().info(QString("Point fixe demande: %1").arg(refLandmark));
@@ -207,6 +387,9 @@ void PipelineManager::runFullPipeline(const QStringList& cbctPaths,
     emit stageStarted(PipelineStage::Validation);
     validateSlices();
     saveResults(outputDir);
+    savePairMetricsCsv(outputDir);
+    saveRegistrationSummaryCsv(outputDir);
+    saveTimingsCsv(outputDir);
     emit stageCompleted(PipelineStage::Validation, true);
 
     m_volumesPreloaded = false;
@@ -255,11 +438,56 @@ bool PipelineManager::preprocessVolumes()
         return false;
     }
 
+    QElapsedTimer stageTimer;
+    stageTimer.start();
+    m_timingReport.preprocessingPerVolumeMs.clear();
+
+    const double targetSpacing = 0.3;
+
     for (size_t i = 0; i < m_volumes.size(); ++i) {
-        emit progressUpdated(static_cast<int>(i * 100 / m_volumes.size()),
-                             QString("Pretraitement %1...").arg(m_volumes[i]->getName()));
+        QElapsedTimer volumeTimer;
+        volumeTimer.start();
+
+        emit progressUpdated(
+            static_cast<int>(i * 100 / m_volumes.size()),
+            QString("Pretraitement %1...")
+                .arg(m_volumes[i]->getName()));
+
+        const auto sp = m_volumes[i]->getSpacing();
+
+        const bool needsResampling =
+            std::abs(sp.x() - targetSpacing) > 1e-6 ||
+            std::abs(sp.y() - targetSpacing) > 1e-6 ||
+            std::abs(sp.z() - targetSpacing) > 1e-6;
+
+        if (needsResampling) {
+            Logger::instance().info(
+                QString("%1: resampling [%2,%3,%4] -> 0.3 mm isotrope")
+                    .arg(m_volumes[i]->getName())
+                    .arg(sp.x(), 0, 'f', 3)
+                    .arg(sp.y(), 0, 'f', 3)
+                    .arg(sp.z(), 0, 'f', 3));
+
+            m_volumes[i]->resampleIsotropic(targetSpacing);
+        }
+
         m_volumes[i]->applyMedianFilter(3);
+
+        const qint64 volumeMs = volumeTimer.elapsed();
+        m_timingReport.preprocessingPerVolumeMs.push_back(volumeMs);
+
+        Logger::instance().info(
+            QString("[TIMING] Preprocessing T%1: %2 s")
+                .arg(i)
+                .arg(volumeMs / 1000.0, 0, 'f', 3));
     }
+
+    m_timingReport.preprocessingMs = stageTimer.elapsed();
+
+    Logger::instance().info(
+        QString("[TIMING] Preprocessing total: %1 s")
+            .arg(m_timingReport.preprocessingMs / 1000.0, 0, 'f', 3));
+
     return true;
 }
 
@@ -272,6 +500,14 @@ bool PipelineManager::registerVolumes()
     }
 
     Logger::instance().info(QString("Registration: reference = %1").arg(m_volumes[0]->getName()));
+
+    m_initializationMode =
+        qEnvironmentVariable("CBCTALIGN_INIT").trimmed().toLower() == "geometry"
+            ? "geometry"
+            : "landmark";
+    Logger::instance().info(
+        QString("[R3] Initialization mode: %1").arg(m_initializationMode)
+    );
 
 
     auto refOrigin = m_volumes[0]->getOrigin();
@@ -298,29 +534,37 @@ bool PipelineManager::registerVolumes()
             .arg(tiOrigin.x(), 0, 'f', 2).arg(tiOrigin.y(), 0, 'f', 2).arg(tiOrigin.z(), 0, 'f', 2));
 
 
-        if (!m_allTimepointLandmarks.empty() &&
-            i < m_allTimepointLandmarks.size() &&
-            !m_allTimepointLandmarks[0].empty() &&
-            !m_allTimepointLandmarks[i].empty()) {
-            Eigen::Vector3d ans_T0 = m_allTimepointLandmarks[0][0].position;
-            Eigen::Vector3d ans_Ti = m_allTimepointLandmarks[i][0].position;
-            Eigen::Vector3d initTrans = ans_Ti - ans_T0;
+        const Landmark* ansT0Landmark =
+            (!m_allTimepointLandmarks.empty())
+                ? findAnsLandmark(m_allTimepointLandmarks[0])
+                : nullptr;
+        const Landmark* ansTiLandmark =
+            (i < m_allTimepointLandmarks.size())
+                ? findAnsLandmark(m_allTimepointLandmarks[i])
+                : nullptr;
 
-            auto params = m_registration.getParameters();
-            params.initMethod = RigidRegistration::InitMethod::Landmark;
-            params.initialTranslation = initTrans;
-            m_registration.setParameters(params);
-
-            Logger::instance().info(
-                QString("  [V6] Landmark init: ANS_T0=[%1,%2,%3] ANS_T%4=[%5,%6,%7]")
-                    .arg(ans_T0.x(), 0, 'f', 2).arg(ans_T0.y(), 0, 'f', 2).arg(ans_T0.z(), 0, 'f', 2)
-                    .arg(i)
-                    .arg(ans_Ti.x(), 0, 'f', 2).arg(ans_Ti.y(), 0, 'f', 2).arg(ans_Ti.z(), 0, 'f', 2));
-            Logger::instance().info(
-                QString("  [V6] Initial translation = [%1, %2, %3] mm")
-                    .arg(initTrans.x(), 0, 'f', 2).arg(initTrans.y(), 0, 'f', 2).arg(initTrans.z(), 0, 'f', 2));
+        if (!ansT0Landmark || !ansTiLandmark) {
+            Logger::instance().error(
+                QString("[R3] ANS introuvable par nom dans T0 ou T%1").arg(i)
+            );
+            return false;
         }
 
+        const Eigen::Vector3d rawAnsDelta =
+            ansTiLandmark->position - ansT0Landmark->position;
+
+        auto params = m_registration.getParameters();
+        if (m_initializationMode == "geometry") {
+            params.initMethod = RigidRegistration::InitMethod::Geometry;
+            params.initialTranslation = Eigen::Vector3d::Zero();
+        } else {
+            params.initMethod = RigidRegistration::InitMethod::Landmark;
+            params.initialTranslation = rawAnsDelta;
+        }
+        m_registration.setParameters(params);
+
+        QElapsedTimer pairTimer;
+        pairTimer.start();
         auto result = m_registration.align(*m_volumes[0], *m_volumes[i]);
 
         if (result.converged) {
@@ -344,9 +588,25 @@ bool PipelineManager::registerVolumes()
                 .arg(alignedOrigin.y(), 0, 'f', 2)
                 .arg(alignedOrigin.z(), 0, 'f', 2));
         } else {
-            Logger::instance().error(QString("Echec registration T%1").arg(i));
+            const qint64 pairMs = pairTimer.elapsed();
+            m_timingReport.registrationMs.push_back(pairMs);
+
+            Logger::instance().error(
+                QString("Echec registration T%1 apres %2 s")
+                    .arg(i)
+                    .arg(pairMs / 1000.0, 0, 'f', 3));
+
             return false;
         }
+
+        const qint64 pairMs = pairTimer.elapsed();
+        m_timingReport.registrationMs.push_back(pairMs);
+
+        Logger::instance().info(
+            QString("[TIMING] Registration T%1 -> T0: %2 s")
+                .arg(i)
+                .arg(pairMs / 1000.0, 0, 'f', 3));
+
         if (m_cancelled) return false;
     }
     return true;
@@ -423,8 +683,16 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
                                      int numSlices,
                                      double rangeMm)
 {
-    Logger::instance().info(QString("=== Extraction coupes (ref=%1, N=%2, range=+/-%3mm) ===")
-        .arg(refLandmark).arg(numSlices).arg(rangeMm));
+    QElapsedTimer extractionTimer;
+    extractionTimer.start();
+
+    Q_UNUSED(numSlices);
+
+Logger::instance().info(
+    QString("=== Extraction coupes (ref=%1, range nominal=+/-%2mm) ===")
+        .arg(refLandmark)
+        .arg(rangeMm, 0, 'f', 1)
+);
 
     m_slices.clear();
 
@@ -446,15 +714,15 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
     }
 
     if (!found) {
-        if (!m_landmarks[0].empty()) {
-            refLmT0 = m_landmarks[0][0];
-            Logger::instance().warning(QString("Landmark '%1' non trouve dans T0, utilisation de '%2'")
-                .arg(refLandmark).arg(refLmT0.name));
-        } else {
-            Logger::instance().error("Aucun landmark dans T0");
-            return false;
-        }
-    }
+    Logger::instance().error(
+        QString(
+            "Landmark de reference '%1' introuvable dans T0 - "
+            "extraction annulee"
+        ).arg(refLandmark)
+    );
+
+    return false;
+}
 
     Logger::instance().info(QString("Point fixe UNIQUE (T0): %1 (%2) [%3, %4, %5]")
         .arg(refLmT0.name).arg(refLmT0.abbreviation)
@@ -483,14 +751,18 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
         (refSz.x()-1) * refSp.x(), (refSz.y()-1) * refSp.y(), (refSz.z()-1) * refSp.z());
 
 
-    double sellaCoords[3] = {refLmT0.position.x(), refLmT0.position.y(), refLmT0.position.z()};
+    double anchorCoords[3] = {
+    refLmT0.position.x(),
+    refLmT0.position.y(),
+    refLmT0.position.z()
+};
     double orgCoords[3] = {refOrg.x(), refOrg.y(), refOrg.z()};
     double maxCoords[3] = {refMax.x(), refMax.y(), refMax.z()};
     QString axisNames[3] = {"X(Sagittal)", "Y(Coronal)", "Z(Axial)"};
 
     for (int a = 0; a < 3; ++a) {
-        double lo = sellaCoords[a] - rangeMm;
-        double hi = sellaCoords[a] + rangeMm;
+        double lo = anchorCoords[a] - rangeMm;
+double hi = anchorCoords[a] + rangeMm;
         if (lo < orgCoords[a] || hi > maxCoords[a]) {
             Logger::instance().warning(
                 QString("  ATTENTION %1: range [%2,%3] depasse le volume [%4,%5]")
@@ -503,23 +775,140 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
     m_planeCalc.setReferenceLandmark(refLmT0);
 
 
-    double sellaXYZ[3] = {refLmT0.position.x(), refLmT0.position.y(), refLmT0.position.z()};
-    double dMinPerAxis[3], dMaxPerAxis[3], stepPerAxis[3];
-    
-    for (int a = 0; a < 3; ++a) {
-        double lo = std::max(sellaXYZ[a] - rangeMm, orgCoords[a]);
-        double hi = std::min(sellaXYZ[a] + rangeMm, maxCoords[a]);
-        dMinPerAxis[a] = lo - sellaXYZ[a];
-        dMaxPerAxis[a] = hi - sellaXYZ[a]; 
-        stepPerAxis[a] = (numSlices > 1) ? (dMaxPerAxis[a] - dMinPerAxis[a]) / (numSlices - 1) : 0.0;
+    // ============================================================
+// Grid-conformant slice sampling
+// N is derived from the physical range and baseline-grid spacing.
+// ============================================================
+
+double anchorXYZ[3] = {
+    refLmT0.position.x(),
+    refLmT0.position.y(),
+    refLmT0.position.z()
+};
+
+double spacingXYZ[3] = {
+    refSp.x(),
+    refSp.y(),
+    refSp.z()
+};
+
+int sizeXYZ[3] = {
+    static_cast<int>(refSz.x()),
+    static_cast<int>(refSz.y()),
+    static_cast<int>(refSz.z())
+};
+
+double dMinPerAxis[3];
+double dMaxPerAxis[3];
+double stepPerAxis[3];
+int numPerAxis[3];
+
+// The preprocessing stage must provide an isotropic reference grid.
+const double gridSpacing = refSp.x();
+
+if (std::abs(refSp.x() - refSp.y()) > 1e-6 ||
+    std::abs(refSp.x() - refSp.z()) > 1e-6) {
+
+    Logger::instance().error(
+        QString("Grille T0 non isotrope: [%1,%2,%3] mm")
+            .arg(refSp.x(), 0, 'f', 3)
+            .arg(refSp.y(), 0, 'f', 3)
+            .arg(refSp.z(), 0, 'f', 3)
+    );
+
+    return false;
+}
+
+// Example for R = 25 mm and s = 0.3 mm:
+// halfSteps = round(25/0.3) = 83
+// N = 2*83 + 1 = 167.
+const int halfSteps =
+    static_cast<int>(std::lround(rangeMm / gridSpacing));
+
+const int gridNumSlices = 2 * halfSteps + 1;
+
+Logger::instance().info(
+    QString(
+        "Grid-conformant extraction: spacing=%1 mm, "
+        "%2 planes/orientation, nominal range=+/-%3 mm"
+    )
+        .arg(gridSpacing, 0, 'f', 2)
+        .arg(gridNumSlices)
+        .arg(rangeMm, 0, 'f', 1)
+);
+
+for (int a = 0; a < 3; ++a) {
+
+    const double sp = spacingXYZ[a];
+
+    if (sizeXYZ[a] < gridNumSlices) {
+
+        Logger::instance().error(
+            QString(
+                "Axe %1: seulement %2 plans disponibles; "
+                "%3 necessaires"
+            )
+                .arg(axisNames[a])
+                .arg(sizeXYZ[a])
+                .arg(gridNumSlices)
+        );
+
+        return false;
     }
 
-    Logger::instance().info(QString("Coupes: %1 par orientation, range=+/-%2mm")
-        .arg(numSlices).arg(rangeMm, 0, 'f', 1));
-    Logger::instance().info(QString("  Sagittal(X): [%1, %2]mm  Coronal(Y): [%3, %4]mm  Axial(Z): [%5, %6]mm")
-        .arg(dMinPerAxis[0], 0, 'f', 1).arg(dMaxPerAxis[0], 0, 'f', 1)
-        .arg(dMinPerAxis[1], 0, 'f', 1).arg(dMaxPerAxis[1], 0, 'f', 1)
-        .arg(dMinPerAxis[2], 0, 'f', 1).arg(dMaxPerAxis[2], 0, 'f', 1));
+    // Nearest native voxel plane to the anatomical anchor.
+    int anchorIndex = static_cast<int>(
+        std::lround(
+            (anchorXYZ[a] - orgCoords[a]) / sp
+        )
+    );
+
+    anchorIndex =
+        std::clamp(anchorIndex, 0, sizeXYZ[a] - 1);
+
+    // Initially center the sampling window around that plane.
+    int firstIndex = anchorIndex - halfSteps;
+
+    // If a boundary is encountered, shift the complete window
+    // inward. Never compress the spacing.
+    firstIndex =
+        std::clamp(
+            firstIndex,
+            0,
+            sizeXYZ[a] - gridNumSlices
+        );
+
+    const int lastIndex =
+        firstIndex + gridNumSlices - 1;
+
+m_anchorSliceIndex[a] = anchorIndex - firstIndex;
+
+    dMinPerAxis[a] =
+        orgCoords[a]
+        + firstIndex * sp
+        - anchorXYZ[a];
+
+    dMaxPerAxis[a] =
+        orgCoords[a]
+        + lastIndex * sp
+        - anchorXYZ[a];
+
+    stepPerAxis[a] = sp;
+    numPerAxis[a] = gridNumSlices;
+}
+
+    
+   Logger::instance().info(
+    QString("  Sagittal(X): [%1, %2]mm  "
+            "Coronal(Y): [%3, %4]mm  "
+            "Axial(Z): [%5, %6]mm")
+        .arg(dMinPerAxis[0], 0, 'f', 1)
+        .arg(dMaxPerAxis[0], 0, 'f', 1)
+        .arg(dMinPerAxis[1], 0, 'f', 1)
+        .arg(dMaxPerAxis[1], 0, 'f', 1)
+        .arg(dMinPerAxis[2], 0, 'f', 1)
+        .arg(dMaxPerAxis[2], 0, 'f', 1)
+);
 
     QStringList orientNames = {"Axial", "Coronal", "Sagittal"};
 
@@ -542,7 +931,7 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
             double axisDMax = dMaxPerAxis[axisIdx];
             double axisStep = stepPerAxis[axisIdx];
 
-            for (int k = 0; k < numSlices; ++k) {
+            for (int k = 0; k < numPerAxis[axisIdx]; ++k) {
                 double d = axisDMin + k * axisStep;
 
                 auto plane = m_planeCalc.computePlane(orient, d);
@@ -554,9 +943,14 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
                 sliceCount++;
             }
 
-            Logger::instance().info(QString("  %1: %2 coupes [%3mm -> %4mm]")
-                .arg(orientNames[orientIdx]).arg(numSlices)
-                .arg(axisDMin, 0, 'f', 1).arg(axisDMax, 0, 'f', 1));
+            Logger::instance().info(
+    QString("  %1: %2 coupes [%3mm -> %4mm], pas=%5mm")
+        .arg(orientNames[orientIdx])
+        .arg(numPerAxis[axisIdx])
+        .arg(axisDMin, 0, 'f', 1)
+        .arg(axisDMax, 0, 'f', 1)
+        .arg(axisStep, 0, 'f', 2)
+);
         }
 
         int percent = static_cast<int>((i + 1) * 100 / m_alignedVolumes.size());
@@ -564,9 +958,23 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
             QString("%1: %2 coupes extraites").arg(m_alignedVolumes[i]->getName()).arg(sliceCount));
     }
 
-    Logger::instance().info(QString("Total: %1 coupes (%2 volumes x 3 orientations x %3 coupes)")
+    Logger::instance().info(
+    QString(
+        "Total: %1 coupes "
+        "(%2 volumes x 3 orientations x %3 coupes)"
+    )
         .arg(m_slices.size())
-        .arg(m_alignedVolumes.size()).arg(numSlices));
+        .arg(m_alignedVolumes.size())
+        .arg(gridNumSlices)
+);
+
+    m_timingReport.extractionMs = extractionTimer.elapsed();
+    m_timingReport.extractedSlices = static_cast<int>(m_slices.size());
+
+    Logger::instance().info(
+        QString("[TIMING] Extraction de %1 coupes: %2 s")
+            .arg(m_timingReport.extractedSlices)
+            .arg(m_timingReport.extractionMs / 1000.0, 0, 'f', 3));
 
     return !m_slices.empty();
 }
@@ -575,66 +983,366 @@ bool PipelineManager::extractSlices(const QString& refLandmark,
 
 bool PipelineManager::validateSlices()
 {
-    if (m_alignedVolumes.size() < 2 || m_slices.empty()) return false;
+    QElapsedTimer validationTimer;
+    validationTimer.start();
 
-    Logger::instance().info("=== Validation MCAGPC ===");
+    m_pairMetrics.clear();
 
+    if (m_alignedVolumes.size() < 2 || m_slices.empty()) {
+        m_timingReport.validationMs = validationTimer.elapsed();
+        Logger::instance().error("[R2] Volumes alignes ou coupes indisponibles");
+        return false;
+    }
 
-    Eigen::Vector3d refT0 = Eigen::Vector3d::Zero();
-    Eigen::Vector3d refT1 = Eigen::Vector3d::Zero();
-    QString refName = "?";
+    const int numberOfVolumes = static_cast<int>(m_alignedVolumes.size());
+    const int slicesPerVolume =
+        static_cast<int>(m_slices.size()) / numberOfVolumes;
+    const int slicesPerOrientation = slicesPerVolume / 3;
 
-    if (m_landmarks.size() >= 2) {
+    if (slicesPerOrientation <= 0) {
+        m_timingReport.validationMs = validationTimer.elapsed();
+        Logger::instance().error("[R2] Nombre de coupes par orientation invalide");
+        return false;
+    }
 
-        for (const auto& lm : m_landmarks[0]) {
-            if (lm.abbreviation == "AN" || lm.name == "ANS") {
-                refT0 = lm.position; refName = "ANS"; break;
+    const QStringList orientationNames = {
+        "Axial", "Coronal", "Sagittal"
+    };
+
+    Logger::instance().info(
+        QString("[R2] Validation pairwise: %1 paires x 3 orientations x %2 plans")
+            .arg(numberOfVolumes - 1)
+            .arg(slicesPerOrientation)
+    );
+
+    // Test interne d'identité sur la coupe axiale de l'ancre.
+    const int axialAnchor =
+        (m_anchorSliceIndex[2] >= 0 &&
+         m_anchorSliceIndex[2] < slicesPerOrientation)
+            ? m_anchorSliceIndex[2]
+            : slicesPerOrientation / 2;
+
+    const Slice2D& identitySlice = m_slices[axialAnchor];
+    const double identitySsim =
+        m_validator.computeSSIM(identitySlice, identitySlice);
+    const double identityNcc =
+        m_validator.computeNCC(identitySlice, identitySlice);
+
+    Logger::instance().info(
+        QString("[R2-SELFCHECK] T0/T0 axial: SSIM=%1 NCC=%2 %3")
+            .arg(identitySsim, 0, 'f', 4)
+            .arg(identityNcc, 0, 'f', 4)
+            .arg(identitySsim > 0.9999 && identityNcc > 0.9999
+                     ? "OK" : "ECHEC")
+    );
+
+    if (identitySsim <= 0.9999 || identityNcc <= 0.9999) {
+        m_timingReport.validationMs = validationTimer.elapsed();
+        Logger::instance().error("[R2] Echec du self-check identite");
+        return false;
+    }
+
+    for (int movingIndex = 1; movingIndex < numberOfVolumes; ++movingIndex) {
+        double deltaP = -1.0;
+        if (static_cast<size_t>(movingIndex - 1) < m_registrationReports.size())
+            deltaP = m_registrationReports[movingIndex - 1].deltaLandmark;
+
+        if (deltaP < 0.0) {
+            Logger::instance().warning(
+                QString("[R2] T0->T%1: residu ANS indisponible; terme anatomique nul")
+                    .arg(movingIndex)
+            );
+        }
+
+        const double anatomicalTerm =
+            1.0 - std::min(1.0, (deltaP >= 0.0 ? deltaP : 2.0) / 2.0);
+
+        for (int orientation = 0; orientation < 3; ++orientation) {
+            const int axisIndex =
+                orientation == 0 ? 2 :
+                orientation == 1 ? 1 : 0;
+
+            const int anchorPlane =
+                (m_anchorSliceIndex[axisIndex] >= 0 &&
+                 m_anchorSliceIndex[axisIndex] < slicesPerOrientation)
+                    ? m_anchorSliceIndex[axisIndex]
+                    : slicesPerOrientation / 2;
+
+            int validPlanes = 0;
+
+            for (int k = 0; k < slicesPerOrientation; ++k) {
+                const int fixedSliceIndex =
+                    orientation * slicesPerOrientation + k;
+                const int movingSliceIndex =
+                    movingIndex * slicesPerVolume
+                    + orientation * slicesPerOrientation
+                    + k;
+
+                if (fixedSliceIndex < 0 || movingSliceIndex < 0 ||
+                    fixedSliceIndex >= static_cast<int>(m_slices.size()) ||
+                    movingSliceIndex >= static_cast<int>(m_slices.size())) {
+                    continue;
+                }
+
+                const QImage fixedFull =
+                    m_slices[fixedSliceIndex].toQImage(300, 2400);
+                const QImage movingFull =
+                    m_slices[movingSliceIndex].toQImage(300, 2400);
+
+                if (fixedFull.isNull() || movingFull.isNull() ||
+                    fixedFull.size() != movingFull.size()) {
+                    continue;
+                }
+
+                const QRect fixedContent = contentBoundingRect(fixedFull);
+                const QRect movingContent = contentBoundingRect(movingFull);
+                const QRect commonRect = fixedContent.intersected(movingContent);
+
+                if (!commonRect.isValid() ||
+                    commonRect.width() < 2 || commonRect.height() < 2) {
+                    continue;
+                }
+
+                const Slice2D fixedCommon =
+                    cropSlice2D(m_slices[fixedSliceIndex], commonRect);
+                const Slice2D movingCommon =
+                    cropSlice2D(m_slices[movingSliceIndex], commonRect);
+
+                if (fixedCommon.data.empty() || movingCommon.data.empty())
+                    continue;
+
+                PairMetricRow row;
+                row.pair = QString("T0_T%1").arg(movingIndex);
+                row.orientation = orientationNames[orientation];
+                row.sliceIndex = k;
+                row.anchorPlane = anchorPlane;
+                row.ssimCommon =
+                    m_validator.computeSSIM(fixedCommon, movingCommon);
+                row.nccCommon =
+                    m_validator.computeNCC(fixedCommon, movingCommon);
+                row.deltaP = deltaP;
+                row.mcagpc =
+                    0.5 * row.ssimCommon
+                    + 0.3 * row.nccCommon
+                    + 0.2 * anatomicalTerm;
+                row.commonAreaFraction =
+                    static_cast<double>(commonRect.width()) * commonRect.height()
+                    / (static_cast<double>(fixedFull.width()) * fixedFull.height());
+                row.ssimFull = m_validator.computeSSIM(
+                    m_slices[fixedSliceIndex],
+                    m_slices[movingSliceIndex]
+                );
+                row.nccFull = m_validator.computeNCC(
+                    m_slices[fixedSliceIndex],
+                    m_slices[movingSliceIndex]
+                );
+                row.initMode = m_initializationMode;
+
+                m_pairMetrics.push_back(row);
+                ++validPlanes;
             }
+
+            Logger::instance().info(
+                QString("[R2] T0->T%1 %2: %3/%4 plans valides, ancre k=%5")
+                    .arg(movingIndex)
+                    .arg(orientationNames[orientation])
+                    .arg(validPlanes)
+                    .arg(slicesPerOrientation)
+                    .arg(anchorPlane)
+            );
         }
-        for (const auto& lm : m_landmarks[1]) {
-            if (lm.abbreviation == "AN" || lm.name == "ANS") {
-                refT1 = lm.position; break;
+    }
+
+    m_timingReport.validationMs = validationTimer.elapsed();
+
+    Logger::instance().info(
+        QString("[TIMING] Calcul des metriques pairwise R2: %1 s")
+            .arg(m_timingReport.validationMs / 1000.0, 0, 'f', 3)
+    );
+
+    return !m_pairMetrics.empty();
+}
+
+
+bool PipelineManager::savePairMetricsCsv(const QString& outputDir)
+{
+    if (m_pairMetrics.empty()) {
+        Logger::instance().warning("[R2] Aucune metrique pairwise a exporter");
+        return false;
+    }
+
+    const QString detailPath =
+        QDir(outputDir).filePath("pairwise_metrics_per_slice.csv");
+    QFile detailFile(detailPath);
+    if (!detailFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Logger::instance().error(
+            QString("[R2] Impossible d'ecrire %1").arg(detailPath)
+        );
+        return false;
+    }
+
+    QTextStream detail(&detailFile);
+    detail << "pair,orientation,slice_k,anchor_plane_k,ssim_common,ncc_common,mcagpc,delta_p_mm,common_area_fraction,ssim_fullplane,ncc_fullplane,init_mode\n";
+
+    for (const auto& row : m_pairMetrics) {
+        detail
+            << row.pair << ','
+            << row.orientation << ','
+            << row.sliceIndex << ','
+            << row.anchorPlane << ','
+            << QString::number(row.ssimCommon, 'f', 6) << ','
+            << QString::number(row.nccCommon, 'f', 6) << ','
+            << QString::number(row.mcagpc, 'f', 6) << ','
+            << QString::number(row.deltaP, 'f', 6) << ','
+            << QString::number(row.commonAreaFraction, 'f', 6) << ','
+            << QString::number(row.ssimFull, 'f', 6) << ','
+            << QString::number(row.nccFull, 'f', 6) << ','
+            << row.initMode << '\n';
+    }
+    detailFile.close();
+
+    const QString summaryPath =
+        QDir(outputDir).filePath("pairwise_metrics_summary.csv");
+    QFile summaryFile(summaryPath);
+    if (!summaryFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Logger::instance().error(
+            QString("[R2] Impossible d'ecrire %1").arg(summaryPath)
+        );
+        return false;
+    }
+
+    QTextStream summary(&summaryFile);
+    summary << "pair,orientation,n_valid,ssim_mean,ssim_sd,ncc_mean,ncc_sd,mcagpc_mean,mcagpc_sd,delta_p_mm,common_area_fraction_mean,ssim_full_mean,ncc_full_mean,anchor_plane_k,anchor_ssim,anchor_ncc,anchor_mcagpc,init_mode\n";
+
+    const QStringList pairs = {"T0_T1", "T0_T2", "T0_T3"};
+    const QStringList orientations = {"Axial", "Coronal", "Sagittal"};
+
+    for (const QString& pair : pairs) {
+        for (const QString& orientation : orientations) {
+            std::vector<double> ssim;
+            std::vector<double> ncc;
+            std::vector<double> mcagpc;
+            std::vector<double> area;
+            std::vector<double> ssimFull;
+            std::vector<double> nccFull;
+            const PairMetricRow* anchorRow = nullptr;
+            double deltaP = -1.0;
+            QString initMode = m_initializationMode;
+            int anchorPlane = -1;
+
+            for (const auto& row : m_pairMetrics) {
+                if (row.pair != pair || row.orientation != orientation)
+                    continue;
+
+                ssim.push_back(row.ssimCommon);
+                ncc.push_back(row.nccCommon);
+                mcagpc.push_back(row.mcagpc);
+                area.push_back(row.commonAreaFraction);
+                ssimFull.push_back(row.ssimFull);
+                nccFull.push_back(row.nccFull);
+                deltaP = row.deltaP;
+                initMode = row.initMode;
+                anchorPlane = row.anchorPlane;
+                if (row.sliceIndex == row.anchorPlane)
+                    anchorRow = &row;
             }
+
+            if (ssim.empty())
+                continue;
+
+            summary
+                << pair << ','
+                << orientation << ','
+                << ssim.size() << ','
+                << QString::number(metricMean(ssim), 'f', 6) << ','
+                << QString::number(metricSampleSd(ssim), 'f', 6) << ','
+                << QString::number(metricMean(ncc), 'f', 6) << ','
+                << QString::number(metricSampleSd(ncc), 'f', 6) << ','
+                << QString::number(metricMean(mcagpc), 'f', 6) << ','
+                << QString::number(metricSampleSd(mcagpc), 'f', 6) << ','
+                << QString::number(deltaP, 'f', 6) << ','
+                << QString::number(metricMean(area), 'f', 6) << ','
+                << QString::number(metricMean(ssimFull), 'f', 6) << ','
+                << QString::number(metricMean(nccFull), 'f', 6) << ','
+                << anchorPlane << ','
+                << QString::number(anchorRow ? anchorRow->ssimCommon : -1.0, 'f', 6) << ','
+                << QString::number(anchorRow ? anchorRow->nccCommon : -1.0, 'f', 6) << ','
+                << QString::number(anchorRow ? anchorRow->mcagpc : -1.0, 'f', 6) << ','
+                << initMode << '\n';
+
+            Logger::instance().info(
+                QString("[R2-SUMMARY] %1 %2: n=%3 SSIM=%4+-%5 NCC=%6+-%7 MCAGPC=%8+-%9 common=%10%")
+                    .arg(QString(pair).replace('_', "->"))
+                    .arg(orientation)
+                    .arg(static_cast<int>(ssim.size()))
+                    .arg(metricMean(ssim), 0, 'f', 4)
+                    .arg(metricSampleSd(ssim), 0, 'f', 4)
+                    .arg(metricMean(ncc), 0, 'f', 4)
+                    .arg(metricSampleSd(ncc), 0, 'f', 4)
+                    .arg(metricMean(mcagpc), 0, 'f', 4)
+                    .arg(metricSampleSd(mcagpc), 0, 'f', 4)
+                    .arg(100.0 * metricMean(area), 0, 'f', 1)
+            );
         }
     }
 
+    summaryFile.close();
 
-    if (m_lastAlignedDeltaP >= 0.0) {
+    Logger::instance().info(
+        QString("[R2] CSV ecrits: %1 et %2")
+            .arg(detailPath)
+            .arg(summaryPath)
+    );
+    return true;
+}
 
-        refT1 = refT0 + Eigen::Vector3d(m_lastAlignedDeltaP, 0.0, 0.0);
-        Logger::instance().info(QString("  [MCAGPC] Utilise dANS aligned = %1mm")
-            .arg(m_lastAlignedDeltaP, 0, 'f', 2));
+bool PipelineManager::saveRegistrationSummaryCsv(const QString& outputDir)
+{
+    if (m_registrationReports.empty()) {
+        Logger::instance().warning("[R3] Aucun rapport de registration a exporter");
+        return false;
     }
 
-    int slicesPerVol = static_cast<int>(m_slices.size() / m_alignedVolumes.size());
-    int slicesPerOrient = slicesPerVol / 3;
-    int midIdx = slicesPerOrient / 2;
-
-    QStringList orientNames = {"Axial", "Coronal", "Sagittal"};
-
-    for (int o = 0; o < 3; ++o) {
-        int idxT0 = o * slicesPerOrient + midIdx;
-        int idxT1 = slicesPerVol + o * slicesPerOrient + midIdx;
-
-        if (idxT0 < static_cast<int>(m_slices.size()) &&
-            idxT1 < static_cast<int>(m_slices.size())) {
-
-            double mcagpc = m_validator.computeMCAGPC(
-                m_slices[idxT0], m_slices[idxT1],
-                refT0, refT1);
-
-            Logger::instance().info(QString("  MCAGPC %1 (d=0, ref=%2): %3 %4")
-                .arg(orientNames[o]).arg(refName)
-                .arg(mcagpc, 0, 'f', 4)
-                .arg(mcagpc > 0.85 ? "OK" : mcagpc > 0.7 ? "WARN" : "FAIL"));
-        }
+    const QString path =
+        QDir(outputDir).filePath("registration_summary.csv");
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        Logger::instance().error(
+            QString("[R3] Impossible d'ecrire %1").arg(path)
+        );
+        return false;
     }
 
+    QTextStream out(&file);
+    out << "init_mode,pair,converged,raw_ans_mm,aligned_ans_mm,final_objective,iterations,time_s\n";
+
+    for (const auto& report : m_registrationReports) {
+        out
+            << m_initializationMode << ','
+            << QString("T0_T%1").arg(report.timepoint) << ','
+            << (report.converged ? 1 : 0) << ','
+            << QString::number(report.deltaLandmarkRaw, 'f', 6) << ','
+            << QString::number(report.deltaLandmark, 'f', 6) << ','
+            << QString::number(report.finalMetric, 'f', 8) << ','
+            << report.iterations << ','
+            << QString::number(report.elapsedMs / 1000.0, 'f', 6)
+            << '\n';
+    }
+
+    file.close();
+    Logger::instance().info(
+        QString("[R3] registration_summary.csv ecrit: %1 mode=%2")
+            .arg(path)
+            .arg(m_initializationMode)
+    );
     return true;
 }
 
 bool PipelineManager::saveResults(const QString& outputDir)
 {
+    QElapsedTimer outputTimer;
+    outputTimer.start();
+
     Logger::instance().info("=== Sauvegarde ===");
 
 
@@ -668,24 +1376,45 @@ bool PipelineManager::saveResults(const QString& outputDir)
         for (int o = 0; o < 3; ++o) {
             int normalizedCount = 0;
             for (int k = 0; k < slicesPerOrient; ++k) {
-                std::vector<QImage> tripletImages;
-                for (int tp = 0; tp < numTimepoints; ++tp) {
-                    int idx = tp * slicesPerVol + o * slicesPerOrient + k;
-                    if (idx >= static_cast<int>(m_slices.size())) break;
-                    tripletImages.push_back(m_slices[idx].toQImage(300, 2400));
-                }
-                if (static_cast<int>(tripletImages.size()) != numTimepoints) continue;
+                std::vector<QImage> timepointImages;
 
-                int smallestIdx = normalizer.detectSmallestFovIndex(tripletImages);
-                auto bbox = normalizer.detectContentBBox(tripletImages[smallestIdx]);
+for (int tp = 0; tp < numTimepoints; ++tp) {
+    const int idx =
+        tp * slicesPerVol
+        + o * slicesPerOrient
+        + k;
+
+    if (idx >= static_cast<int>(m_slices.size()))
+        break;
+
+    timepointImages.push_back(
+        m_slices[idx].toQImage(300, 2400)
+    );
+}
+
+if (static_cast<int>(timepointImages.size()) != numTimepoints)
+    continue;
+
+const int smallestIdx =
+    normalizer.detectSmallestFovIndex(timepointImages);
+
+const auto bbox =
+    normalizer.detectContentBBox(
+        timepointImages[smallestIdx]
+    );
+
+
+
                 if (bbox.valid) {
                     commonBBoxes[qMakePair(o, k)] = bbox;
                     ++normalizedCount;
                 }
             }
-            Logger::instance().info(
-                QString("[NORMALIZE]   %1 : %2/%3 triplets bbox calculee")
-                    .arg(orientNames[o]).arg(normalizedCount).arg(slicesPerOrient));
+           Logger::instance().info(
+    QString("[NORMALIZE]   %1 : %2/%3 bbox communes calculees")
+        .arg(orientNames[o])
+        .arg(normalizedCount)
+        .arg(slicesPerOrient));
         }
     }
 
@@ -734,7 +1463,12 @@ bool PipelineManager::saveResults(const QString& outputDir)
 
                 double distRaw = (ans_T0 - ans_Ti).norm();
                 double distAligned = (ans_T0 - ans_Ti_aligned).norm();
-                if (j == 0) m_lastAlignedDeltaP = distAligned;  
+                if (m_landmarks[0][j].name == "ANS" ||
+    m_landmarks[0][j].abbreviation == "AN")
+{
+    m_lastAlignedDeltaP = distAligned;
+}
+  
 
                 Logger::instance().info(QString("  %1: dT0-T%2 raw=%3mm  aligned=%4mm %5")
                     .arg(m_landmarks[0][j].name)
@@ -756,6 +1490,12 @@ bool PipelineManager::saveResults(const QString& outputDir)
                 .arg(dist < 2.0 ? "OK" : dist < 5.0 ? "WARN" : "FAIL"));
         }
     }
+    m_timingReport.outputMs = outputTimer.elapsed();
+
+    Logger::instance().info(
+        QString("[TIMING] Normalisation FOV et export: %1 s")
+            .arg(m_timingReport.outputMs / 1000.0, 0, 'f', 3));
+
     return true;
 }
 
@@ -764,6 +1504,14 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
                                           double deltaThresholdMm)
 {
     m_cancelled = false;
+    resetTimings();
+    m_initializationMode =
+        qEnvironmentVariable("CBCTALIGN_INIT").trimmed().toLower() == "geometry"
+            ? "geometry"
+            : "landmark";
+    Logger::instance().info(
+        QString("[R3] Initialization mode: %1").arg(m_initializationMode)
+    );
     m_deltaThresholdMm = deltaThresholdMm;
     m_registrationReports.clear();
 
@@ -798,31 +1546,59 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
     for (size_t i = 1; i < m_volumes.size(); ++i) {
         emit progressUpdated(static_cast<int>(i * 100 / m_volumes.size()),
                              QString("Registration T%1 -> T0...").arg(i));
+        if (i >= m_allTimepointLandmarks.size()) {
+            Logger::instance().error(
+                QString("[R3] Landmarks manquants pour T%1").arg(i)
+            );
+            return false;
+        }
 
+        const Landmark* ansT0Landmark =
+            findAnsLandmark(m_allTimepointLandmarks[0]);
+        const Landmark* ansTiLandmark =
+            findAnsLandmark(m_allTimepointLandmarks[i]);
 
-        Eigen::Vector3d ans_T0 = m_allTimepointLandmarks[0][0].position;
-        Eigen::Vector3d ans_Ti = (i < m_allTimepointLandmarks.size() &&
-                                  !m_allTimepointLandmarks[i].empty())
-                                 ? m_allTimepointLandmarks[i][0].position
-                                 : ans_T0;
-        Eigen::Vector3d initTrans = ans_Ti - ans_T0;
+        if (!ansT0Landmark || !ansTiLandmark) {
+            Logger::instance().error(
+                QString("[R3] ANS introuvable par nom dans T0 ou T%1").arg(i)
+            );
+            return false;
+        }
+
+        const Eigen::Vector3d ans_T0 = ansT0Landmark->position;
+        const Eigen::Vector3d ans_Ti = ansTiLandmark->position;
+        const Eigen::Vector3d rawAnsDelta = ans_Ti - ans_T0;
 
         auto params = m_registration.getParameters();
-        params.initMethod = RigidRegistration::InitMethod::Landmark;
-        params.initialTranslation = initTrans;
+        if (m_initializationMode == "geometry") {
+            params.initMethod = RigidRegistration::InitMethod::Geometry;
+            params.initialTranslation = Eigen::Vector3d::Zero();
+            Logger::instance().info(
+                QString("[R3] T0->T%1: geometry initialization")
+                    .arg(i)
+            );
+        } else {
+            params.initMethod = RigidRegistration::InitMethod::Landmark;
+            params.initialTranslation = rawAnsDelta;
+            Logger::instance().info(
+                QString("[R3] T0->T%1: ANS initialization [%2,%3,%4] mm")
+                    .arg(i)
+                    .arg(rawAnsDelta.x(), 0, 'f', 2)
+                    .arg(rawAnsDelta.y(), 0, 'f', 2)
+                    .arg(rawAnsDelta.z(), 0, 'f', 2)
+            );
+        }
         m_registration.setParameters(params);
 
         timer.restart();
         auto result = m_registration.align(*m_volumes[0], *m_volumes[i]);
-        qint64 ms = timer.elapsed();
 
         RegistrationReport rep;
         rep.timepoint = static_cast<int>(i);
         rep.converged = result.converged;
         rep.finalMetric = result.finalMetric;
         rep.iterations = result.iterations;
-        rep.elapsedMs = ms;
-        rep.deltaLandmarkRaw = initTrans.norm();   
+        rep.deltaLandmarkRaw = rawAnsDelta.norm();   
 
         if (result.converged) {
             m_registrationResults.push_back(result);
@@ -849,11 +1625,25 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
             Logger::instance().error(QString("Echec registration T%1").arg(i));
         }
 
+        rep.elapsedMs = timer.elapsed();
+        m_timingReport.registrationMs.push_back(rep.elapsedMs);
+
+        Logger::instance().info(
+            QString("[TIMING] Registration T%1 -> T0: %2 s")
+                .arg(i)
+                .arg(rep.elapsedMs / 1000.0, 0, 'f', 3));
+
         m_registrationReports.push_back(rep);
         if (m_cancelled) { emit stageCompleted(PipelineStage::Registration, false); return false; }
     }
 
     emit stageCompleted(PipelineStage::Registration, true);
+    const QString registrationOutputDir = QDir::cleanPath(
+        QDir(QCoreApplication::applicationDirPath()).filePath("../results")
+    );
+    QDir().mkpath(registrationOutputDir);
+    saveRegistrationSummaryCsv(registrationOutputDir);
+
     Logger::instance().info("========== REGISTRATION ONLY TERMINE ==========");
     emit pipelineFinished(true);
     return true;
@@ -906,17 +1696,34 @@ PipelineManager::runExtractionOnly(const QString& outputDir,
 
     saveResults(outputDir);
 
+    rep.timepoints =
+    static_cast<int>(m_alignedVolumes.size());
 
-    rep.timepoints = static_cast<int>(m_alignedVolumes.size());
-    rep.totalSlices = static_cast<int>(m_slices.size());
-    rep.slicesPerOrientation = slicesPerOrientation;
-    rep.ok = !m_slices.empty();
+rep.totalSlices =
+    static_cast<int>(m_slices.size());
 
-    Logger::instance().info(QString("Extraction terminee: %1 coupes (%2 TP x 3 x %3)")
-        .arg(rep.totalSlices).arg(rep.timepoints).arg(slicesPerOrientation));
+rep.slicesPerOrientation =
+    (rep.timepoints > 0)
+        ? rep.totalSlices / (rep.timepoints * 3)
+        : 0;
+
+rep.ok = !m_slices.empty();
+
+Logger::instance().info(
+    QString("Extraction terminee: %1 coupes (%2 TP x 3 x %3)")
+        .arg(rep.totalSlices)
+        .arg(rep.timepoints)
+        .arg(rep.slicesPerOrientation)
+);
+
+
+
 
 
     validateSlices();
+    savePairMetricsCsv(outputDir);
+    saveRegistrationSummaryCsv(outputDir);
+    saveTimingsCsv(outputDir);
 
     Logger::instance().info("========== EXTRACTION ONLY TERMINE ==========");
     return rep;
