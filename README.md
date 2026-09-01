@@ -1,19 +1,29 @@
 # CBCTAlign
 
-Automated spatio-temporal alignment of longitudinal CBCT scans for maxillofacial bone regeneration assessment, in a few clicks.
+Landmark-initialized longitudinal alignment of CBCT scans for maxillofacial bone-regeneration analysis.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![Qt 5.15](https://img.shields.io/badge/Qt-5.15-green.svg)](https://www.qt.io/)
-[![ITK 5.2](https://img.shields.io/badge/ITK-5.2-orange.svg)](https://itk.org/)
+[![ITK 5.3](https://img.shields.io/badge/ITK-5.3-orange.svg)](https://itk.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg)]()
 
-**CBCTAlign** is an open-source C++/Qt desktop application for the spatio-temporal alignment of longitudinal cone-beam computed tomography (CBCT) volumes. It provides a guided workflow — from cephalometric landmark import to validated 2D slice comparison — for the quantitative follow-up of maxillofacial bone regeneration after implant placement, sinus lifting, alveolar grafting, or Guided Bone Regeneration (GBR) procedures.
+**CBCTAlign** is an open-source C++/Qt desktop application for the longitudinal
+alignment and analysis of cone-beam computed tomography (CBCT) examinations.
+
+The workflow combines cephalometric landmark detection or import,
+landmark-informed rigid registration, transformation into a common baseline
+reference system, anatomically referenced slice extraction, common-support
+normalization, and image-based quality assessment.
+
+The resulting corresponding image series are intended to support quantitative
+analysis of maxillofacial bone regeneration and future deep-learning
+applications.
 
 ---
 
 ## Table of Contents
- 
+
 - [Software Architecture](#software-architecture)
 - [Key Features](#key-features)
 - [Dependencies](#dependencies)
@@ -28,50 +38,98 @@ Automated spatio-temporal alignment of longitudinal CBCT scans for maxillofacial
 
 ## Software Architecture
 
-CBCTAlign adopts a modular architecture that cleanly separates the **graphical user interface** (Qt Widgets), the **core image-processing pipeline** (registration, slice extraction, FOV normalization), the **validation module** (MCAGPC metric), and the **output generation layer** (aligned NIfTI volumes, PNG slice series, CSV reports). This design enables independent development of each component and future extension to additional registration methods, landmarks, or metrics.
+CBCTAlign adopts a modular architecture that separates the **graphical user
+interface** (Qt Widgets), the **core image-processing pipeline**, the
+**quality-assessment module**, and the **output generation layer**.
 
 The processing pipeline executes five sequential stages:
 
-1. **Loading & preprocessing** — DICOM/NIfTI loading via DCMTK and ITK I/O, isotropic resampling, and median filtering.
-2. **Landmark detection / import** — in-application detection via the integrated ALI_CBCT process, or parsing of existing ALI_CBCT JSON markup files, with optional manual refinement.
-3. **Landmark-initialized rigid registration** — translation initialized from cephalometric landmarks, then refined by Mattes Mutual Information over a 3-level multi-resolution pyramid.
-4. **2D slice extraction & FOV normalization** — axial, coronal, and sagittal slices centered on the reference landmark, normalized across heterogeneous CBCT protocols.
-5. **MCAGPC validation & export** — composite quality metric (SSIM, NCC, landmark displacement) and structured output.
+1. **Loading and preprocessing** — DICOM/NIfTI loading, isotropic resampling,
+   and 3D median filtering.
+
+2. **Landmark detection / import** — cephalometric landmark detection through
+   ALI_CBCT or import of existing JSON landmark annotations, with optional
+   visual inspection and manual correction.
+
+3. **Landmark-informed rigid registration** — anatomical initialization
+   followed by six-degree-of-freedom rigid registration using Mattes mutual
+   information in a three-level multi-resolution framework.
+
+4. **Common-reference slice extraction and FOV normalization** — follow-up
+   examinations are transformed into the baseline coordinate system before
+   corresponding axial, coronal, and sagittal image planes are extracted.
+
+5. **Quality assessment and export** — pairwise common-support processing,
+   SSIM, NCC, MCAGPC computation, visualization, and structured output
+   generation.
 
 ### Key Components
 
 1. **CBCT I/O:** DICOM and NIfTI loading via DCMTK and ITK.
-2. **Registration Engine:** ITK-based landmark-initialized multi-resolution rigid registration (Mattes MI).
-3. **Validation Module:** MCAGPC composite metric combining structural similarity, cross-correlation, and anatomical landmark displacement.
-4. **Interactive GUI:** Qt-based five-step interface with a synchronized multi-timepoint viewer.
+2. **Registration Engine:** ITK-based landmark-informed multi-resolution rigid
+   registration using Mattes mutual information.
+3. **Quality-Assessment Module:** pairwise SSIM, NCC, and the descriptive
+   MCAGPC quality indicator.
+4. **Interactive GUI:** Qt-based five-step interface with a synchronized
+   longitudinal viewer.
 
 ---
 
 ## Key Features
 
-- **Landmark-initialized rigid registration** — uses cephalometric landmarks (ANS, Sella, Nasion, PNS), detected in-application via the integrated [ALI_CBCT](https://github.com/lucanchling/ALI_CBCT) process or imported from JSON markup files, to initialize Mattes Mutual Information optimization, preventing convergence to local minima.
-- **Multi-resolution 3D rigid registration** — ITK-based pipeline with a 3-level pyramid (shrink factors 4, 2, 1).
-- **Automatic FOV normalization** — handles heterogeneous CBCT acquisition protocols (large craniofacial FOV vs. reduced dental FOV).
-- **Anatomically guided 2D slice extraction** — axial, coronal, and sagittal slices centered on a user-selected reference landmark.
-- **MCAGPC composite validation metric** — combines SSIM, normalized cross-correlation (NCC), and post-registration landmark displacement.
-- **Synchronized multi-timepoint viewer** — interactive 3×N grid view (3 orientations × N timepoints) for longitudinal inspection.
-- **Structured PNG export** — ready-to-use 2D slice series for downstream deep learning pipelines.
+- **Landmark-informed rigid registration** — uses cephalometric landmarks such
+  as ANS, Sella, Nasion, and PNS to provide an anatomical initialization before
+  intensity-based registration.
+
+- **Six-degree-of-freedom rigid transformation** — preserves longitudinal
+  anatomical changes without introducing local deformation.
+
+- **Multi-resolution registration** — uses Mattes mutual information with
+  shrink factors `[4, 2, 1]` and smoothing sigmas `[2, 1, 0]`.
+
+- **Common baseline reference system** — registered follow-up examinations are
+  resampled into the coordinate system of the baseline CBCT.
+
+- **Heterogeneous-FOV support** — supports craniofacial and reduced dental FOV
+  acquisitions and restricts pairwise image comparisons to their available
+  common spatial support.
+
+- **Grid-conformant slice extraction** — generates corresponding axial,
+  coronal, and sagittal planes from the common baseline grid.
+
+- **Pairwise image assessment** — computes SSIM and NCC within the common image
+  support available for each longitudinal pair.
+
+- **MCAGPC quality indicator** — combines SSIM, NCC, and an anatomical landmark
+  term as a descriptive engineering indicator.
+
+- **Synchronized longitudinal viewer** — displays corresponding image planes
+  across multiple registered timepoints.
+
+- **Structured export** — produces aligned volumes and corresponding image
+  series suitable for quantitative analysis and downstream deep-learning
+  applications.
 
 ---
 
 ## Dependencies
 
-| Library  | Version | Role |
-|----------|---------|------|
-| ITK      | 5.2     | Image registration, resampling, Mattes MI metric, multi-resolution pyramid |
-| Qt       | 5.15    | Graphical user interface (Widgets, Core, GUI modules) |
-| VTK      | 9.0     | 3D volume visualization (optional) |
-| DCMTK    | 3.6     | DICOM file I/O |
-| Eigen    | 3.4     | Linear algebra for transformation matrices |
-| CMake    | ≥ 3.16  | Cross-platform build system |
+### Configuration Used for the Reported Experiment
 
-**Compilers tested:** GCC 9+ (Linux), MSVC 2019+ (Windows)
-**Operating systems tested:** Ubuntu 20.04+, Ubuntu 24.04, Windows 10+
+| Library | Version | Role |
+|---|---:|---|
+| ITK | 5.3.0 | Image registration, resampling, filtering, and multi-resolution processing |
+| Qt | 5.15.13 | Graphical user interface |
+| Eigen | 3.4 | Linear algebra and transformation operations |
+| DCMTK | 3.6 | DICOM input/output |
+| VTK | 9.1.0 | Optional three-dimensional visualization |
+| 3D Slicer + ALI_CBCT | 5.x | Automatic cephalometric landmark localization |
+| CMake | 3.28.3 | Cross-platform build configuration |
+
+The reported experiment was performed under **Linux Mint 22.1** using
+**GCC 13.3.0** and **CMake 3.28.3**.
+
+Core CBCTAlign processing was CPU-based; no GPU acceleration was used.
 
 ---
 
@@ -79,137 +137,323 @@ The processing pipeline executes five sequential stages:
 
 ### Prerequisites
 
-1. **Git** — install from [git-scm.com](https://git-scm.com/) if needed.
-2. **Build tools** — a C++17 compiler (GCC 9+ or MSVC 2019+) and CMake ≥ 3.16.
-3. **Libraries** — Qt 5.15, ITK 5.2, VTK 9.0, DCMTK 3.6, Eigen 3.4.
-4. **Landmark detection** — the [ALI_CBCT](https://github.com/lucanchling/ALI_CBCT) Python process is integrated directly into the CBCTAlign interface, so cephalometric landmark coordinates can be detected from within the application. Alternatively, existing landmark JSON files can be imported directly.
+1. **Git**
+2. **C++17-compatible compiler**
+3. **CMake**
+4. **Qt 5.15**
+5. **ITK 5.3**
+6. **VTK 9.1**
+7. **DCMTK 3.6**
+8. **Eigen 3.4**
+9. **3D Slicer + ALI_CBCT**, when automatic cephalometric landmark detection
+   is required
 
-### Steps
+CBCTAlign can also import previously generated ALI_CBCT JSON landmark
+annotations.
 
-**Linux (Ubuntu 20.04+)**
+### Linux
 
 ```bash
-# 1. Clone and install system dependencies
+# 1. Clone the repository
 git clone https://github.com/elmoubarakijamila/CBCTAlign.git
 cd CBCTAlign
+
+# 2. Install the available system dependencies
 chmod +x install_dependencies.sh
 ./install_dependencies.sh
 
-# 2. Build with CMake
-mkdir build && cd build
+# 3. Configure and build
+mkdir -p build
+cd build
 cmake ..
 make -j$(nproc)
 
-# 3. Run
+# 4. Run
 ./CBCTAlign
 ```
 
-**Windows 10+**
+### Windows
+
+A Windows build requires a C++17-compatible compiler together with equivalent
+Qt, ITK, VTK, DCMTK, Eigen, and CMake installations.
+
+Example CMake workflow:
 
 ```bash
-# Requires Qt 5.15, ITK 5.2, VTK 9.0, DCMTK 3.6, CMake 3.16+ (via vcpkg or manual install)
 git clone https://github.com/elmoubarakijamila/CBCTAlign.git
 cd CBCTAlign
-mkdir build && cd build
-cmake .. -G "Visual Studio 16 2019"
+
+mkdir build
+cd build
+
+cmake ..
 cmake --build . --config Release
 ```
+
+The experimental configuration reported in the associated study was executed
+under Linux Mint 22.1.
 
 ---
 
 ## Usage
 
-CBCTAlign is organized as five sequential steps shown in the left-hand sidebar.
+CBCTAlign is organized as five sequential steps shown in the application's
+left-hand sidebar.
 
 ### Step 1 — Load CBCT Volumes
-Import the longitudinal acquisitions via **File → Open NIfTI** (or **Open DICOM**), one file per timepoint. Each loaded volume appears in a summary table showing its shape (voxels), spacing (mm), origin, and field of view. Volumes are labeled T0, T1, T2, … in acquisition order.
+
+Import the longitudinal CBCT acquisitions through **File → Open NIfTI** or the
+available DICOM-loading workflow.
+
+Each loaded volume is displayed with its principal image information,
+including:
+
+- dimensions in voxels;
+- voxel spacing;
+- physical origin;
+- field of view.
+
+The acquisitions are organized according to their longitudinal timepoints,
+with the baseline examination represented as `T0` and follow-up examinations
+as `T1`, `T2`, and subsequent timepoints.
 
 ![Step 1 — Load CBCT](docs/images/image1_1.png)
 
-![Step 1 — File selection dialog](docs/images/image1_2.png)
+![Step 1 — File Selection](docs/images/image1_2.png)
+
+---
 
 ### Step 2 — Cephalometric Landmarks
-Detect the landmarks directly within CBCTAlign by running the integrated ALI_CBCT process (select the model and reference landmark), **or** import existing ALI_CBCT JSON markup files via **File → Load Landmarks JSON**, one per timepoint. CBCTAlign extracts the landmark coordinates and populates a color-coded table with the name, abbreviation, and (x, y, z) position in millimeters for each timepoint.
+
+CBCTAlign supports two approaches for obtaining cephalometric landmarks.
+
+Landmarks can be detected using the ALI_CBCT workflow through a local
+3D Slicer environment, or previously generated ALI_CBCT JSON markup files can
+be imported directly.
+
+Supported landmarks include:
+
+- ANS — Anterior Nasal Spine;
+- Sella;
+- Nasion;
+- PNS — Posterior Nasal Spine.
+
+Landmark coordinates can be inspected and, when necessary, manually corrected
+before registration.
 
 ![Step 2 — Landmarks](docs/images/image2.png)
 
-### Step 3 — Rigid Registration
-Select the reference anchor (default: ANS at T0) and click **Run Registration**. Each moving volume is initialized from the landmark displacement, then refined by maximizing Mattes Mutual Information over a 3-level multi-resolution pyramid. The results table reports convergence status, final Mutual Information, and registration time per timepoint.
+---
+
+### Step 3 — Landmark-Informed Rigid Registration
+
+Select the reference anatomical anchor and click **Run Registration**.
+
+The baseline examination `T0` is used as the fixed reference, while each
+follow-up examination is independently registered to `T0`.
+
+The selected anatomical landmark provides the initial translation. A
+subsequent six-degree-of-freedom rigid transformation is optimized from the
+volumetric image information using Mattes mutual information.
+
+The registration uses a three-level multi-resolution framework with:
+
+```text
+Shrink factors:    [4, 2, 1]
+Smoothing sigmas:  [2, 1, 0]
+```
+
+The current experimental configuration uses:
+
+```text
+Mattes MI histogram bins: 50
+Metric sampling:          25%
+Transformation:           rigid, 6 DOF
+```
+
+The registration output reports information such as:
+
+- post-registration anatomical anchor discrepancy;
+- optimizer objective;
+- final-resolution iteration count;
+- execution time.
+
+In the ITK implementation used by CBCTAlign, the optimizer objective follows
+the minimization convention and corresponds to **negative mutual information
+(-MI)**. Negative objective values are therefore expected and do not indicate
+registration failure.
+
+These optimizer values are intended for convergence information and should not
+be interpreted directly as spatial-registration errors.
 
 ![Step 3 — Registration](docs/images/image3.png)
 
-### Step 4 — Slice Extraction
-Set the number of slices per orientation and the range (± mm) around the anchor, then click **Run Extraction**. CBCTAlign extracts axial, coronal, and sagittal slices centered on the reference landmark for every timepoint, then normalizes the field of view across timepoints. A summary reports the number of timepoints, slices per orientation, and total slices saved.
+---
+
+### Step 4 — Corresponding Slice Extraction
+
+After registration, all follow-up volumes are represented in the baseline
+coordinate system.
+
+Axial, coronal, and sagittal slices are extracted around the selected
+anatomical reference defined in the baseline CBCT.
+
+For the configuration used in the reported experiment:
+
+```text
+Processing-grid spacing:  0.3 mm isotropic
+Nominal half-range:       25 mm
+Planes per orientation:   167
+Orientations:             3
+Slices per CBCT:          501
+```
+
+The 167 planes are consecutive native planes of the common baseline processing
+grid.
+
+When a requested sampling window approaches a volume boundary, the complete
+sampling window is shifted inward rather than compressed. This preserves both
+the number of planes and the 0.3 mm inter-plane spacing.
+
+No additional through-plane interpolation is performed during slice
+extraction. Interpolation is applied earlier during volume resampling and
+transformation into the common baseline coordinate system.
 
 ![Step 4 — Extraction](docs/images/image4.png)
 
-### Step 5 — Validation & Visualization
-The synchronized grid viewer displays the aligned 2D slices (three orientations × N timepoints). Each orientation has an independent slice index, Window/Level controls adjust contrast, and any panel can be opened in a zoom dialog. The MCAGPC metric is computed per orientation to quantify alignment quality.
+---
 
-![Step 5 — Validation](docs/images/image5.png)
+### Step 5 — Quality Assessment and Visualization
+
+The synchronized longitudinal viewer displays corresponding axial, coronal,
+and sagittal image planes across the registered timepoints.
+
+For quantitative comparison, CBCTAlign determines the **pairwise common image
+support** between the baseline and each follow-up examination.
+
+SSIM and NCC are computed within this common spatial support so that
+non-overlapping background regions are not interpreted as longitudinal image
+differences.
+
+CBCTAlign also computes the **Multi-Criteria Anatomically Guided Pixel
+Comparison (MCAGPC)** indicator, combining:
+
+- Structural Similarity Index Measure (SSIM);
+- normalized cross-correlation (NCC);
+- an anatomical landmark-based spatial term.
+
+In the current experimental configuration:
+
+```text
+SSIM weight:       0.5
+NCC weight:        0.3
+Anatomical weight: 0.2
+ΔPmax:             2 mm
+```
+
+MCAGPC is used as a **descriptive engineering quality indicator**. It should
+not be interpreted as an independently clinically validated registration
+accuracy metric.
+
+![Step 5 — Quality Assessment](docs/images/image5.png)
 
 ---
 
 ## Configuration
 
-CBCTAlign reads two optional environment variables so that no machine-specific paths are hard-coded:
+CBCTAlign supports optional environment variables to avoid hard-coded
+machine-specific paths.
 
 | Variable | Purpose | Default if unset |
-|----------|---------|------------------|
-| `CBCTALIGN_DATA_DIR` | Folder where file dialogs open by default (your CBCT data and results). | `~/CBCTAlign_data` |
-| `ALI_CBCT_HOME` | Folder containing your ALI_CBCT install (only needed for in-app landmark detection). | `~/ALI_CBCT_home` |
+|---|---|---|
+| `CBCTALIGN_DATA_DIR` | Default directory for CBCT data and generated results | `~/CBCTAlign_data` |
+| `ALI_CBCT_HOME` | Local ALI_CBCT installation used for landmark detection | `~/ALI_CBCT_home` |
+
+Example:
 
 ```bash
 export CBCTALIGN_DATA_DIR="$HOME/path/to/your/data"
 export ALI_CBCT_HOME="$HOME/path/to/your/ALI_CBCT"
 ```
 
-If unset, CBCTAlign still runs — dialogs simply open at the default locations.
+If these variables are not defined, CBCTAlign uses its default locations or
+allows the corresponding files and folders to be selected through the
+graphical interface.
 
 ---
+
 ## Output Structure
 
-After extraction, results are written under your chosen output folder using a structured naming scheme:
+After registration and slice extraction, results are written under the selected
+output directory using a structured organization.
 
+Example:
+
+```text
 results/
-
 ├── T0_aligned.nii.gz
-
 ├── T1_aligned.nii.gz
-
 ├── T0/
-
-│   ├── Axial/slice_000.png
-
-│   ├── Coronal/slice_000.png
-
-│   └── Sagittal/slice_000.png
-
+│   ├── Axial/
+│   │   ├── slice_000.png
+│   │   ├── slice_001.png
+│   │   └── ...
+│   ├── Coronal/
+│   │   ├── slice_000.png
+│   │   └── ...
+│   └── Sagittal/
+│       ├── slice_000.png
+│       └── ...
 ├── T1/
-
+│   ├── Axial/
+│   ├── Coronal/
+│   └── Sagittal/
 └── ...
+```
 
+Registered volumes are saved in NIfTI format, while corresponding
+two-dimensional planes are exported as consistently named PNG series.
 
-Aligned volumes are saved in NIfTI format; 2D slices are saved as PNG series with consistent naming, ready for downstream deep learning pipelines.
+These outputs can be used for longitudinal quantitative analysis and as
+preprocessed input for downstream deep-learning pipelines.
+
+---
+
+## Research Scope
+
+CBCTAlign is intended as a preprocessing and analysis framework for
+longitudinal CBCT data.
+
+The current evaluation represents a technical proof of concept. The software
+establishes a common reference system, generates corresponding image regions,
+and provides engineering quality indicators for longitudinal analysis.
+
+MCAGPC and the post-registration anchor discrepancy should not be interpreted
+as independent clinical validation of whole-volume registration accuracy.
 
 ---
 
 ## Contributing
 
-Contributions are welcome. Please fork the repository and submit a pull request.
+Contributions are welcome. Please fork the repository and submit a pull
+request.
 
 ### Contributors
 
-- Jamila Elmoubaraki ([ORCID](https://orcid.org/))
+- Jamila El Moubaraki
 - Omar Boutkhoum ([ORCID](https://orcid.org/0000-0002-0945-7520))
-- Hamid El Byad ([ORCID](https://orcid.org/))
+- Hamid El Byad
 
-Developed at the **LAROSERI Laboratory**, Department of Computer Science, Faculty of Sciences, Chouaib Doukkali University, El Jadida, Morocco, in collaboration with the Dental Clinic, Casablanca.
+Developed at the **LAROSERI Laboratory**, Department of Computer Science,
+Faculty of Sciences, Chouaib Doukkali University, El Jadida, Morocco, in
+collaboration with a dental clinic in Casablanca, Morocco.
 
 ---
 
 ## License
 
-This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for details.
+This project is licensed under the **MIT License**. See the [LICENSE](LICENSE)
+file for details.
 
-For questions, contact **elmoubaraki.jamila@ucd.ac.ma** or open an issue on the [GitHub repository](https://github.com/elmoubarakijamila/CBCTAlign/issues).
+For questions, contact **elmoubaraki.jamila@ucd.ac.ma** or open an issue on the
+[GitHub repository](https://github.com/elmoubarakijamila/CBCTAlign/issues).
