@@ -1,0 +1,44 @@
+{
+  "_comment": "Stable-region declaration for CBCTALIGN_INIT=auto. Fill it from the surgical record and the T0 scan ONLY, before any registration is run, then freeze it (its sha256 is written into every QC report). Coordinates are physical; Slicer shows RAS, so keep coordinate_system RAS when you copy points from Slicer.",
+  "patient": "CASE2",
+  "coordinate_system": "RAS",
+  "declared_by": "JE",
+  "declared_on": "2026-11-24",
+  "source": "operative report: <graft procedure, site (tooth numbers), material>",
+  "reference": {
+    "_comment": "The anatomically stable subregion of the jaw carrying the surgical site (maxilla OR mandible, never both). AMASSS can provide the initial jaw segmentation, but crop/exclude unstable dental and dentoalveolar regions before using it as the reference mask. For maxilla, use a frozen MAX/PIZ-style stable region; for mandible, use a frozen mandibular-body region excluding teeth/alveolar bone and other unstable structures. Primitives are intersected with the mask.",
+    "body": "maxilla",
+    "mask_file": "CASE2_T0_AMASSS_seg.nii.gz",
+    "labels": [
+      4
+    ],
+    "primitives": []
+  },
+  "surgical_site": {
+    "_comment": "Everything that may change biologically: graft, augmented ridge, implant sites, sinus-lift region. Union of a painted label file and/or primitives. A margin is added automatically.",
+    "primitives": [
+      {
+        "type": "sphere",
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius_mm": 10.0
+      }
+    ]
+  },
+  "parameters": {
+    "exclusion_margin_mm": 5.0,
+    "shell_mm": 2.0,
+    "bone_threshold_scale": 1.0,
+    "metal": {
+      "mode": "quantile",
+      "value": 0.999,
+      "min_component_mm3": 20.0,
+      "margin_mm": 2.0
+    },
+    "min_volume_cm3": 2.0,
+    "min_surgical_on_reference": 0.5
+  }
+}

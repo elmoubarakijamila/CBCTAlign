@@ -15,6 +15,7 @@ namespace CBCTAlign {
 
 class CBCTVolume;
 using ImageType = itk::Image<float, 3>;
+using RegistrationMaskType = itk::Image<unsigned char, 3>;
 
 struct RegistrationResult {
     Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
@@ -24,6 +25,7 @@ struct RegistrationResult {
     int iterations = 0;
     bool converged = false;
     QString errorMessage;
+    QString stopCondition;
 
 
     double initialMetric = 0.0;          
@@ -41,9 +43,12 @@ public:
 
 
     enum class InitMethod {
-        Geometry,  
-        Moments,   
-        Landmark  
+        Geometry,
+        Moments,
+        Landmark,       // legacy ANS-only translation
+        MultiLandmark,  // full rigid transform from >=3 matched landmarks
+        ExplicitTransform // full rigid FIXED->MOVING seed from any source
+                          // (QC-validated landmarks, multi-start search)
     };
 
     struct Parameters {
@@ -59,7 +64,12 @@ public:
 
 
         InitMethod initMethod = InitMethod::Moments;
-    Eigen::Vector3d initialTranslation = Eigen::Vector3d::Zero();  
+        // Legacy single-landmark initialization. Kept for reproducibility.
+        Eigen::Vector3d initialTranslation = Eigen::Vector3d::Zero();
+        // Full affine representation of a rigid FIXED->MOVING transform.
+        Eigen::Matrix4d initialTransform = Eigen::Matrix4d::Identity();
+        // false: skip the dense initial-MI evaluation (short multi-start runs)
+        bool computeInitialMetric = true;
         bool useFixedImageMask = true;     
         float maskAirThreshold = 0.0f;    
                                            
@@ -75,6 +85,8 @@ public:
     Parameters getParameters() const { return m_params; }
 
     RegistrationResult align(const CBCTVolume& fixed, const CBCTVolume& moving);
+    RegistrationResult align(const CBCTVolume& fixed, const CBCTVolume& moving,
+                             RegistrationMaskType::Pointer fixedMask);
 
 
     std::shared_ptr<CBCTVolume> applyTransform(
@@ -93,6 +105,26 @@ public:
         TransformPointer transform);
 
     void cancel() { m_cancelled = true; }
+
+    // Air-exclusion foreground mask, same construction as the default fixed mask.
+    static RegistrationMaskType::Pointer computeForegroundMask(
+        const CBCTVolume& volume, float hardThreshold = 0.0f);
+
+    struct MetricEvaluation {
+        bool ok = false;
+        double value = 0.0;      // ITK convention: -MI, lower is better
+        int validPoints = 0;
+        int totalPoints = 0;
+        QString errorMessage;
+    };
+    // Mattes MI at a FIXED transform on a deterministic regular point set
+    // (every strideVoxels voxels inside fixedMask, which must share the fixed
+    // grid). Used to compare candidates from different starts on identical samples.
+    static MetricEvaluation evaluateMetric(
+        const CBCTVolume& fixed, const CBCTVolume& moving,
+        RegistrationMaskType::Pointer fixedMask,
+        const Eigen::Matrix4d& fixedToMoving,
+        int strideVoxels = 4, int histogramBins = 50);
 
 signals:
     void progressUpdated(int iteration, double metric, int level);

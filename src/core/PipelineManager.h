@@ -12,6 +12,10 @@
 #include "SlicePlaneCalculator.h"
 #include "SliceExtractor.h"
 #include "ValidationMetrics.h"
+#include "LandmarkQualityEvaluator.h"
+#include "StableRegionBuilder.h"
+#include "StableRegionMask.h"
+#include <map>
 
 namespace CBCTAlign {
 
@@ -27,13 +31,17 @@ class PipelineManager : public QObject
 public:
 
     struct RegistrationReport {
-        int    timepoint = 0;          
-        double deltaLandmarkRaw = 0.0; 
-        double deltaLandmark = -1.0;  
-        double finalMetric = 0.0;     
+        int    timepoint = 0;
+        double deltaLandmarkRaw = 0.0;
+        double deltaLandmark = -1.0;
+        double coarseMetric = 0.0;
+        double finalMetric = 0.0;
         int    iterations = 0;
         bool   converged = false;
-        qint64 elapsedMs = 0;          
+        bool   regionalRefinement = false;
+        QString stableRegion;
+        int    stableMaskVoxels = 0;
+        qint64 elapsedMs = 0;
     };
 
     struct ExtractionReport {
@@ -158,7 +166,28 @@ private:
     std::vector<RegistrationReport> m_registrationReports;
     TimingReport m_timingReport;
     std::vector<PairMetricRow> m_pairMetrics;
-    QString m_initializationMode = "landmark";
+    QString m_initializationMode = "multilandmark";
+
+    // CBCTALIGN_INIT=auto (definitions in PipelineManagerAutoInit.cpp)
+    bool ensureLandmarkQc();
+    bool autoInitialize(size_t i, RigidRegistration::Parameters& params);
+    StableRegionMask::Result buildStableRegion(StableRegionMask::Parameters& stableParams);
+    RegistrationMaskType::Pointer pairStableSupport(size_t i, RegistrationMaskType::Pointer omega,
+                                                    const Eigen::Matrix4d& fixedToMoving, int* kept);
+    bool registrationQc(size_t i, const RigidRegistration::Parameters& base,
+                        const RegistrationResult& coarse, const RegistrationResult& fine,
+                        RegistrationMaskType::Pointer pairMask,
+                        const RigidRegistration::Parameters& fineParams);
+    bool m_lmqcLoaded = false;
+    QString m_lmqcPatient;
+    LandmarkQualityEvaluator::Thresholds m_lmqcThresholds;
+    LandmarkQualityEvaluator::Manifest m_aliManifest;
+    std::vector<LandmarkQualityEvaluator::ScanReport> m_lmqcReports;
+    StableRegionBuilder::Config m_stableCfg;
+    StableRegionBuilder::Stats m_stableStats;
+    RegistrationMaskType::Pointer m_stableOmega;
+    std::map<size_t, RegistrationMaskType::Pointer> m_movingExclusion;
+    std::map<QString, RegistrationMaskType::Pointer> m_stableVariants;
 
     double m_deltaThresholdMm = 2.0;
 

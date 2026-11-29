@@ -40,10 +40,10 @@ namespace {
 
     const QString BASE_DATA_DIR = qEnvironmentVariable(
         "CBCTALIGN_DATA_DIR", QDir::homePath() + "/CBCTAlign_data");
-    const QString DEFAULT_DICOM_DIR    = BASE_DATA_DIR + "/MOULID_HICHAM/CBCT";
-    const QString DEFAULT_NIFTI_DIR    = BASE_DATA_DIR + "/MOULID_HICHAM/nifti";
-    const QString DEFAULT_LANDMARK_DIR = BASE_DATA_DIR + "/MOULID_HICHAM/nifti";   
-    const QString DEFAULT_CSV_DIR      = BASE_DATA_DIR + "/MOULID_HICHAM";
+    const QString DEFAULT_DICOM_DIR    = BASE_DATA_DIR + "/CASE1/CBCT";
+    const QString DEFAULT_NIFTI_DIR    = BASE_DATA_DIR + "/CASE1/nifti";
+    const QString DEFAULT_LANDMARK_DIR = BASE_DATA_DIR + "/CASE1/nifti";   
+    const QString DEFAULT_CSV_DIR      = BASE_DATA_DIR + "/CASE1";
     const QString DEFAULT_OUTPUT_DIR   = BASE_DATA_DIR + "/results";
 
     inline QString lastDirOrDefault(const QString& key, const QString& defaultDir) {
@@ -348,7 +348,7 @@ mHelp->addAction("About", [this]() {
     QMessageBox::about(
         this,
         "CBCTAlign",
-        "CBCTAlign v1.0\n\n"
+        "CBCTAlign v1.1\n\n"
         "Landmark-Initialized Longitudinal CBCT Alignment\n"
         "for Maxillofacial Bone-Regeneration Analysis\n\n"
         "Open-source C++/Qt software"
@@ -1325,9 +1325,41 @@ void MainWindow::onDetectLandmarksRich()
             failedAll << QString("%1: process start failed").arg(tpName);
             continue;
         }
-        proc.waitForFinished(-1);
-        QString output = proc.readAll();
-        Logger::instance().info(QString("[%1] ALI_CBCT output:\n").arg(tpName) + output);
+        QString output;
+
+        while (proc.state() != QProcess::NotRunning) {
+            proc.waitForReadyRead(100);
+
+            const QString chunk =
+                QString::fromLocal8Bit(proc.readAll());
+
+            if (!chunk.isEmpty()) {
+                output += chunk;
+                Logger::instance().info(
+                    QString("[%1] ALI_CBCT: %2")
+                        .arg(tpName, chunk.trimmed()));
+            }
+
+            QApplication::processEvents();
+        }
+
+        output += QString::fromLocal8Bit(proc.readAll());
+
+        Logger::instance().info(
+            QString("[%1] ALI_CBCT output:\n").arg(tpName) + output);
+
+        if (proc.exitStatus() != QProcess::NormalExit ||
+            proc.exitCode() != 0) {
+            failedAll << QString("%1: ALI_CBCT exit code %2")
+                         .arg(tpName)
+                         .arg(proc.exitCode());
+            Logger::instance().error(
+                QString("[%1] ALI_CBCT failed, exit code=%2")
+                    .arg(tpName)
+                    .arg(proc.exitCode()));
+            m_allTimepointLandmarks.push_back({});
+            continue;
+        }
 
 
         for (const QString& lm : selected)

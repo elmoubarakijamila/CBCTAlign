@@ -17,16 +17,16 @@ int main(int argc, char* argv[])
 
     QApplication app(argc, argv);
     app.setApplicationName("CBCTAlign");
-    app.setApplicationVersion("1.0.0");
+    app.setApplicationVersion("1.1.0");
     app.setOrganizationName("CBCTAlign Research");
     app.setStyle(QStyleFactory::create("Fusion"));
 
     std::cout << "\n"
-        "  CBCTAlign v1.0 — Alignement Spatio-Temporel CBCT\n"
+        "  CBCTAlign v1.1 — Alignement Spatio-Temporel CBCT\n"
         "  Guide par Points Cephalometriques\n\n";
 
     CBCTAlign::Logger::instance().init("cbctalign.log");
-    CBCTAlign::Logger::instance().info("CBCTAlign démarré v1.0");
+    CBCTAlign::Logger::instance().info("CBCTAlign démarré v1.1");
 
     try {
         CBCTAlign::MainWindow w;

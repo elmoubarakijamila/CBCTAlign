@@ -2,6 +2,7 @@
  * @file LandmarkIO.cpp
  */
 #include "LandmarkIO.h"
+#include "LandmarkRigidInitializer.h"
 #include <QFile>
 #include <QTextStream>
 #include <QStringList>
@@ -183,13 +184,10 @@ std::vector<Landmark> LandmarkIO::toLandmarks(
         lm.confidence = entry.confidence;
 
 
-        if (entry.name == "Sella")          lm.abbreviation = "S";
-        else if (entry.name == "Nasion")    lm.abbreviation = "N";
-        else if (entry.name == "Basion")    lm.abbreviation = "Ba";
-        else if (entry.name == "Menton")    lm.abbreviation = "Me";
-        else if (entry.name == "ZygionLeft")  lm.abbreviation = "ZL";
-        else if (entry.name == "ZygionRight") lm.abbreviation = "ZR";
-        else lm.abbreviation = entry.name.left(2);
+        // Canonical IDs are critical for longitudinal matching.
+        // In the old code, "ANS" could become "AN" via left(2),
+        // which made multi-timepoint correspondence fragile.
+        lm.abbreviation = LandmarkRigidInitializer::canonicalId(entry.name);
 
         lms.push_back(lm);
     }

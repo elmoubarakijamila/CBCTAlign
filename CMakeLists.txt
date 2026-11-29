@@ -33,6 +33,13 @@ set(CORE_SOURCES
     src/core/CBCTVolume.cpp
     src/core/RigidRegistration.cpp
     src/core/CephalometricDetector.cpp
+    src/core/LandmarkRigidInitializer.cpp
+    src/core/RegistrationQC.cpp
+    src/core/StableRegionBuilder.cpp
+    src/core/PipelineManagerAutoInit.cpp
+    src/core/RegistrationInitializerSelector.cpp
+    src/core/LandmarkQualityEvaluator.cpp
+    src/core/StableRegionMask.cpp
     src/core/SlicePlaneCalculator.cpp
     src/core/SliceExtractor.cpp
     src/core/ValidationMetrics.cpp
@@ -45,6 +52,12 @@ set(CORE_HEADERS
     src/core/CBCTVolume.h
     src/core/RigidRegistration.h
     src/core/CephalometricDetector.h
+    src/core/LandmarkRigidInitializer.h
+    src/core/RegistrationQC.h
+    src/core/StableRegionBuilder.h
+    src/core/RegistrationInitializerSelector.h
+    src/core/LandmarkQualityEvaluator.h
+    src/core/StableRegionMask.h
     src/core/SlicePlaneCalculator.h
     src/core/SliceExtractor.h
     src/core/ValidationMetrics.h

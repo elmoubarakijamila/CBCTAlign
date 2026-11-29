@@ -26,13 +26,58 @@
 
 
 #include <itkTransformFileWriter.h>
+#include <cmath>
+#include <limits>
 
 namespace CBCTAlign {
 
 
 using MaskPixelType       = unsigned char;
-using MaskImageType       = itk::Image<MaskPixelType, 3>;
+using MaskImageType       = RegistrationMaskType;
 using MaskSpatialObjectType = itk::ImageMaskSpatialObject<3>;
+
+static itk::Point<double, 3> imagePhysicalCenter(ImageType::Pointer image)
+{
+    const auto region = image->GetLargestPossibleRegion();
+    itk::ContinuousIndex<double, 3> centerIndex;
+    const auto start = region.GetIndex();
+    const auto size = region.GetSize();
+    for (unsigned int d = 0; d < 3; ++d) {
+        centerIndex[d] = static_cast<double>(start[d])
+            + 0.5 * static_cast<double>(size[d] - 1);
+    }
+
+    itk::Point<double, 3> center;
+    image->TransformContinuousIndexToPhysicalPoint(centerIndex, center);
+    return center;
+}
+
+static void setEulerFromAffineMatrix(
+    RigidRegistration::TransformPointer transform,
+    const Eigen::Matrix4d& affine,
+    const itk::Point<double, 3>& center)
+{
+    RigidRegistration::TransformType::MatrixType rotation;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            rotation(r, c) = affine(r, c);
+
+    transform->SetCenter(center);
+    transform->SetMatrix(rotation);
+
+    // Euler3DTransform uses y = R(x-c) + c + t.
+    // affine stores y = R x + b, therefore t = b - c + R c.
+    Eigen::Vector3d cvec(center[0], center[1], center[2]);
+    Eigen::Matrix3d R = affine.block<3,3>(0,0);
+    Eigen::Vector3d b = affine.block<3,1>(0,3);
+    Eigen::Vector3d t = b - cvec + R * cvec;
+
+    RigidRegistration::TransformType::OutputVectorType translation;
+    translation[0] = t.x();
+    translation[1] = t.y();
+    translation[2] = t.z();
+    transform->SetTranslation(translation);
+}
 
 static MaskImageType::Pointer buildAirExclusionMask(
     ImageType::Pointer fixedImage,
@@ -135,12 +180,39 @@ bool RigidRegistration::validateParameters(QString& errorMsg) const
         errorMsg = "saveTransformTfm enabled but transformOutputPath is empty";
         return false;
     }
+
+    if (m_params.initMethod == InitMethod::MultiLandmark ||
+        m_params.initMethod == InitMethod::ExplicitTransform) {
+        const Eigen::Matrix3d R = m_params.initialTransform.block<3,3>(0,0);
+        const Eigen::Vector3d t = m_params.initialTransform.block<3,1>(0,3);
+        if (!R.allFinite() || !t.allFinite()) {
+            errorMsg = "initialTransform contains non-finite values";
+            return false;
+        }
+        const double orthogonalityError =
+            (R.transpose() * R - Eigen::Matrix3d::Identity()).norm();
+        const double determinantError = std::abs(R.determinant() - 1.0);
+        if (orthogonalityError > 1e-3 || determinantError > 1e-3) {
+            errorMsg = QString(
+                "initialTransform is not a valid rigid rotation (orthErr=%1, det=%2)")
+                .arg(orthogonalityError, 0, 'g', 4)
+                .arg(R.determinant(), 0, 'g', 6);
+            return false;
+        }
+    }
     return true;
 }
 
 
 RegistrationResult RigidRegistration::align(
     const CBCTVolume& fixed, const CBCTVolume& moving)
+{
+    return align(fixed, moving, nullptr);
+}
+
+RegistrationResult RigidRegistration::align(
+    const CBCTVolume& fixed, const CBCTVolume& moving,
+    RegistrationMaskType::Pointer externalFixedMask)
 {
     RegistrationResult result;
     result.converged = false;
@@ -186,18 +258,25 @@ RegistrationResult RigidRegistration::align(
         initializer->SetMovingImage(movingImage);
 
 
-        if (m_params.initMethod == InitMethod::Landmark) {
-
-
+        if (m_params.initMethod == InitMethod::MultiLandmark ||
+            m_params.initMethod == InitMethod::ExplicitTransform) {
+            const auto center = imagePhysicalCenter(fixedImage);
+            setEulerFromAffineMatrix(transform, m_params.initialTransform, center);
+            Logger::instance().info(
+                m_params.initMethod == InitMethod::ExplicitTransform
+                    ? "Init: EXPLICIT rigid transform (selected seed)"
+                    : "Init: MULTI-LANDMARK rigid transform (rotation + translation)");
+        } else if (m_params.initMethod == InitMethod::Landmark) {
+            // Legacy mode retained only to reproduce previous experiments.
             initializer->GeometryOn();
-            initializer->InitializeTransform();  
+            initializer->InitializeTransform();
 
             TransformType::OutputVectorType lmTrans;
             lmTrans[0] = m_params.initialTranslation.x();
             lmTrans[1] = m_params.initialTranslation.y();
             lmTrans[2] = m_params.initialTranslation.z();
             transform->SetTranslation(lmTrans);
-            Logger::instance().info("Init: LANDMARK (ANS-based translation)");
+            Logger::instance().info("Init: LEGACY LANDMARK (ANS translation only)");
         } else {
             if (m_params.initMethod == InitMethod::Moments) {
                 initializer->MomentsOn();
@@ -225,7 +304,25 @@ RegistrationResult RigidRegistration::align(
 
 
         MaskSpatialObjectType::Pointer maskSO;  // keep alive in scope
-        if (m_params.useFixedImageMask) {
+        if (externalFixedMask) {
+            maskSO = MaskSpatialObjectType::New();
+            maskSO->SetImage(externalFixedMask);
+            maskSO->Update();
+            metric->SetFixedImageMask(maskSO);
+
+            int vIn = 0, vTot = 0;
+            itk::ImageRegionConstIterator<MaskImageType> it(
+                externalFixedMask, externalFixedMask->GetLargestPossibleRegion());
+            for (it.GoToBegin(); !it.IsAtEnd(); ++it) {
+                ++vTot;
+                if (it.Get() != 0) ++vIn;
+            }
+            const double pct = (vTot > 0) ? (100.0 * vIn / vTot) : 0.0;
+            Logger::instance().info(QString(
+                "  Fixed mask: EXTERNAL STABLE ROI, %1/%2 voxels (%3%)")
+                .arg(vIn).arg(vTot).arg(pct, 0, 'f', 3));
+            emit maskComputed(vIn, vTot, -1.0f);
+        } else if (m_params.useFixedImageMask) {
             Logger::instance().info("Building air exclusion mask on fixed image...");
 
             int vIn = 0, vTot = 0;
@@ -327,7 +424,7 @@ RegistrationResult RigidRegistration::align(
 
 
         double initialMI = 0.0;
-        try {
+        if (m_params.computeInitialMetric) try {
             metric->SetFixedImage(fixedImage);
             metric->SetMovingImage(movingImage);
             metric->SetTransform(transform);
@@ -364,7 +461,18 @@ RegistrationResult RigidRegistration::align(
         result.initialMetric = initialMI;
         result.metricImprovement = initialMI - result.finalMetric;
         result.numberOfLevelsCompleted = numberOfLevels;
-        result.converged = true;
+        result.stopCondition = QString::fromStdString(
+            optimizer->GetStopConditionDescription());
+
+        // Update() completing without exception is necessary, but not sufficient.
+        // Reaching the hard iteration limit is kept as non-converged so the caller
+        // cannot silently accept an unfinished optimization.
+        const QString stopLower = result.stopCondition.toLower();
+        const bool hitIterationLimit =
+            stopLower.contains("maximum number of iterations") ||
+            stopLower.contains("maximum number of iteration");
+        result.converged = std::isfinite(result.finalMetric)
+            && !hitIterationLimit;
 
         // ----------------------------------------------------------------
 
@@ -395,6 +503,8 @@ RegistrationResult RigidRegistration::align(
             .arg(result.metricImprovement, 0, 'f', 6));
         Logger::instance().info(QString("  Iterations  = %1")
             .arg(result.iterations));
+        Logger::instance().info(QString("  Stop condition = %1")
+            .arg(result.stopCondition));
         Logger::instance().info(QString("  Translation = [%1, %2, %3] mm")
             .arg(result.translation.x(), 0, 'f', 3)
             .arg(result.translation.y(), 0, 'f', 3)
@@ -577,6 +687,81 @@ void RigidRegistration::RegistrationObserver::Execute(
             .arg(m_level).arg(m_iteration)
             .arg(metric, 0, 'f', 6).arg(stepLength, 0, 'f', 6));
     }
+}
+
+RegistrationMaskType::Pointer RigidRegistration::computeForegroundMask(
+    const CBCTVolume& volume, float hardThreshold)
+{
+    if (!volume.isLoaded()) return nullptr;
+    int vIn = 0, vTot = 0;
+    float thr = 0.0f;
+    return buildAirExclusionMask(volume.getITKImage(), hardThreshold, vIn, vTot, thr);
+}
+
+RigidRegistration::MetricEvaluation RigidRegistration::evaluateMetric(
+    const CBCTVolume& fixed, const CBCTVolume& moving,
+    RegistrationMaskType::Pointer fixedMask,
+    const Eigen::Matrix4d& fixedToMoving,
+    int strideVoxels, int histogramBins)
+{
+    MetricEvaluation ev;
+    if (!fixed.isLoaded() || !moving.isLoaded()) {
+        ev.errorMessage = "Volumes not loaded";
+        return ev;
+    }
+    try {
+        ImagePointer fixedImage = fixed.getITKImage();
+        ImagePointer movingImage = moving.getITKImage();
+        const auto region = fixedImage->GetLargestPossibleRegion();
+        if (fixedMask && fixedMask->GetLargestPossibleRegion() != region) {
+            ev.errorMessage = "fixedMask does not share the fixed image grid";
+            return ev;
+        }
+
+        using MetricType = itk::MattesMutualInformationImageToImageMetricv4<
+            ImageType, ImageType>;
+        auto metric = MetricType::New();
+        metric->SetNumberOfHistogramBins(histogramBins);
+        metric->SetFixedImage(fixedImage);
+        metric->SetMovingImage(movingImage);
+
+        auto transform = TransformType::New();
+        setEulerFromAffineMatrix(transform, fixedToMoving, imagePhysicalCenter(fixedImage));
+        metric->SetMovingTransform(transform);
+
+        using PointSetType = MetricType::FixedSampledPointSetType;
+        auto points = PointSetType::New();
+        points->Initialize();
+        const auto start = region.GetIndex();
+        const auto size = region.GetSize();
+        const long s = std::max(1, strideVoxels);
+        itk::SizeValueType id = 0;
+        for (long z = 0; z < static_cast<long>(size[2]); z += s)
+            for (long y = 0; y < static_cast<long>(size[1]); y += s)
+                for (long x = 0; x < static_cast<long>(size[0]); x += s) {
+                    ImageType::IndexType idx;
+                    idx[0] = start[0] + x; idx[1] = start[1] + y; idx[2] = start[2] + z;
+                    if (fixedMask && fixedMask->GetPixel(idx) == 0) continue;
+                    ImageType::PointType p;
+                    fixedImage->TransformIndexToPhysicalPoint(idx, p);
+                    points->SetPoint(id++, p);
+                }
+        ev.totalPoints = static_cast<int>(id);
+        if (id == 0) {
+            ev.errorMessage = "empty evaluation point set";
+            return ev;
+        }
+        metric->SetFixedSampledPointSet(points);
+        metric->SetUseSampledPointSet(true);
+        metric->Initialize();
+        ev.value = metric->GetValue();
+        ev.validPoints = static_cast<int>(metric->GetNumberOfValidPoints());
+        ev.ok = std::isfinite(ev.value) && ev.validPoints > 0
+                && ev.value < 0.5 * std::numeric_limits<double>::max();
+    } catch (const itk::ExceptionObject& ex) {
+        ev.errorMessage = QString::fromStdString(ex.what());
+    }
+    return ev;
 }
 
 } // namespace CBCTAlign

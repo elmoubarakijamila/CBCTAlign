@@ -48,7 +48,6 @@ qrc_*.cpp
 *.dicom
 data/
 patients/
-MOULID_*
 T0/
 T1/
 T2/
@@ -62,3 +61,47 @@ results/
 __pycache__/
 *.pyc
 .venv/
+
+# Local AI models
+ALI_CBCT_models/
+
+# Local experiment outputs
+results_r23/
+
+# Downloaded MDPI templates
+MDPI_template_ACS/
+MDPI_template_ACS.zip
+
+# LaTeX temporary files
+*.aux
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Patient data and outputs: never commit
+data/
+results*/
+landmark_runs/
+*.nii
+*.nii.gz
+*.dcm
+*.mrk.json
+*.log
+*.zip
+CBCTAlign_revision_*/
+*_backup_*/
+config/stable_region.*.json
+!config/stable_region.example.json
+
+# Revision v1.1
+backup_*/
+/*.pdf
+docs/images/
+CBCTAlign_revision_*
+tools/inventaire.py
+tools/probe_gates.py
+tools/annotate_slicer.py
+tools/ali_probe.py.backup
+CMakeLists.txt.backup_before_v2_20261124_002045
+config/ali_manifest.json

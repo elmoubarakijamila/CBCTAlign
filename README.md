@@ -1,6 +1,6 @@
 # CBCTAlign
 
-Landmark-initialized longitudinal alignment of CBCT scans for maxillofacial bone-regeneration analysis.
+Open-source workflow for longitudinal CBCT registration in maxillofacial imaging (technical proof of concept, release v1.1).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
@@ -16,9 +16,9 @@ landmark-informed rigid registration, transformation into a common baseline
 reference system, anatomically referenced slice extraction, common-support
 normalization, and image-based quality assessment.
 
-The resulting corresponding image series are intended to support quantitative
-analysis of maxillofacial bone regeneration and future deep-learning
-applications.
+The resulting corresponding image series may support future quantitative
+analysis of maxillofacial bone regeneration and deep-learning applications.
+These uses have not been clinically validated (see [Research Scope](#research-scope)).
 
 ---
 
@@ -31,6 +31,8 @@ applications.
 - [Usage](#usage)
 - [Configuration](#configuration)
 - [Output Structure](#output-structure)
+- [Reproducing the Paper Results](#reproducing-the-paper-results-v11)
+- [Research Scope](#research-scope)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -51,8 +53,9 @@ The processing pipeline executes five sequential stages:
    ALI_CBCT or import of existing JSON landmark annotations, with optional
    visual inspection and manual correction.
 
-3. **Landmark-informed rigid registration** — anatomical initialization
-   followed by six-degree-of-freedom rigid registration using Mattes mutual
+3. **Rigid registration** — landmark-based initialization, or a
+   foreground-centroid seed with a 27-start rotation search when no common
+   landmark passes quality control (release v1.1), followed by six-degree-of-freedom rigid registration using Mattes mutual
    information in a three-level multi-resolution framework.
 
 4. **Common-reference slice extraction and FOV normalization** — follow-up
@@ -80,6 +83,11 @@ The processing pipeline executes five sequential stages:
 - **Landmark-informed rigid registration** — uses cephalometric landmarks such
   as ANS, Sella, Nasion, and PNS to provide an anatomical initialization before
   intensity-based registration.
+
+- **Image-based initialization (v1.1)** — when no common landmark passes
+  quality control, a foreground-centroid seed and a 27-start rotation search
+  are used, followed by refinement on stable bone and split-half quality
+  control.
 
 - **Six-degree-of-freedom rigid transformation** — preserves longitudinal
   anatomical changes without introducing local deformation.
@@ -217,9 +225,7 @@ The acquisitions are organized according to their longitudinal timepoints,
 with the baseline examination represented as `T0` and follow-up examinations
 as `T1`, `T2`, and subsequent timepoints.
 
-![Step 1 — Load CBCT](docs/images/image1_1.png)
 
-![Step 1 — File Selection](docs/images/image1_2.png)
 
 ---
 
@@ -241,13 +247,17 @@ Supported landmarks include:
 Landmark coordinates can be inspected and, when necessary, manually corrected
 before registration.
 
-![Step 2 — Landmarks](docs/images/image2.png)
 
 ---
 
-### Step 3 — Landmark-Informed Rigid Registration
+### Step 3 — Rigid Registration
 
 Select the reference anatomical anchor and click **Run Registration**.
+
+In release v1.1, `CBCTALIGN_INIT` selects the initialization: `ans` (single
+ANS anchor), `auto` (landmark quality control, then a foreground-centroid seed
+and a 27-start rotation search if no common landmark is accepted), `geometry`
+(geometric centre) or `multilandmark` (default).
 
 The baseline examination `T0` is used as the fixed reference, while each
 follow-up examination is independently registered to `T0`.
@@ -286,7 +296,6 @@ registration failure.
 These optimizer values are intended for convergence information and should not
 be interpreted directly as spatial-registration errors.
 
-![Step 3 — Registration](docs/images/image3.png)
 
 ---
 
@@ -319,7 +328,6 @@ No additional through-plane interpolation is performed during slice
 extraction. Interpolation is applied earlier during volume resampling and
 transformation into the common baseline coordinate system.
 
-![Step 4 — Extraction](docs/images/image4.png)
 
 ---
 
@@ -355,7 +363,6 @@ MCAGPC is used as a **descriptive engineering quality indicator**. It should
 not be interpreted as an independently clinically validated registration
 accuracy metric.
 
-![Step 5 — Quality Assessment](docs/images/image5.png)
 
 ---
 
@@ -368,6 +375,14 @@ machine-specific paths.
 |---|---|---|
 | `CBCTALIGN_DATA_DIR` | Default directory for CBCT data and generated results | `~/CBCTAlign_data` |
 | `ALI_CBCT_HOME` | Local ALI_CBCT installation used for landmark detection | `~/ALI_CBCT_home` |
+| `CBCTALIGN_INIT` | Initialization: `multilandmark`, `ans`, `auto` or `geometry` | `multilandmark` |
+| `CBCTALIGN_LMQC_DIR` | Folder of the landmark quality-control reports (`auto` mode) | none |
+| `CBCTALIGN_ALI_MANIFEST` | ALI_CBCT manifest used by landmark quality control | none |
+| `CBCTALIGN_STABLE_CONFIG` | Stable-region configuration (JSON) for regional refinement | none |
+| `CBCTALIGN_MULTISTART` | 27-start rotation search (`0` disables it) | `1` |
+| `CBCTALIGN_QC_SPLITHALF` | Split-half registration QC (`0` disables it) | `1` |
+| `CBCTALIGN_QC_OUT` | Output folder of the QC reports | value of `CBCTALIGN_LMQC_DIR` |
+| `CBCTALIGN_SAVE_ALIGNED` | Folder where the registered volumes are saved after registration | not saved |
 
 Example:
 
@@ -419,12 +434,29 @@ preprocessed input for downstream deep-learning pipelines.
 
 ---
 
+## Reproducing the Paper Results (v1.1)
+
+The repository contains the scripts used for the revised article:
+
+- `tools/registration_eval.py` — known-transformation experiment, comparison
+  with elastix, bone-surface distance, MCAGPC sensitivity and common-support
+  coverage;
+- `tools/make_figure.py` — colour-fusion figures of registered pairs;
+- `tools/export_dataset.py` — anonymized copy of a case;
+- `reproduce/` — commands and settings used to recompute the Case 1 tables.
+
+The anonymized Case 1 dataset will be deposited at Zenodo upon acceptance of
+the article. Patient data are never stored in this repository.
+
+---
+
 ## Research Scope
 
 CBCTAlign is intended as a preprocessing and analysis framework for
 longitudinal CBCT data.
 
-The current evaluation represents a technical proof of concept. The software
+The current evaluation is a technical proof of concept on two patients, with
+no clinical validation. The software
 establishes a common reference system, generates corresponding image regions,
 and provides engineering quality indicators for longitudinal analysis.
 

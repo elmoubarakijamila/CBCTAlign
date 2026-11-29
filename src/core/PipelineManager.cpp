@@ -4,6 +4,8 @@
 #include "PipelineManager.h"
 #include "Logger.h"
 #include "SliceNormalizer.h"
+#include "LandmarkRigidInitializer.h"
+#include "StableRegionMask.h"
 #include <QMap>
 #include <QPair>
 #include <QElapsedTimer>
@@ -34,6 +36,77 @@ const Landmark* findAnsLandmark(const std::vector<Landmark>& landmarks)
         }
     }
     return nullptr;
+}
+
+QMap<QString, const Landmark*> landmarksByCanonicalId(
+    const std::vector<Landmark>& landmarks)
+{
+    QMap<QString, const Landmark*> byId;
+    for (const auto& lm : landmarks) {
+        const QString id = LandmarkRigidInitializer::canonicalId(lm);
+        if (id.isEmpty()) continue;
+        if (!byId.contains(id) || byId[id]->confidence < lm.confidence)
+            byId[id] = &lm;
+    }
+    return byId;
+}
+
+bool environmentFlag(const char* name, bool defaultValue)
+{
+    const QString value = qEnvironmentVariable(name).trimmed().toLower();
+    if (value.isEmpty()) return defaultValue;
+    if (value == "0" || value == "false" || value == "off" || value == "no")
+        return false;
+    if (value == "1" || value == "true" || value == "on" || value == "yes")
+        return true;
+    return defaultValue;
+}
+
+// Stable-region (regional) refinement after the coarse MI stage.
+// - auto: always on, because the registration QC runs inside this stage.
+// - multilandmark: on by default.
+// - ans / geometry: off by default, so that the single-stage Case 1 protocol
+//   described in the article (ANS or geometric-centre initialization, one
+//   multi-resolution MI registration) is reproduced exactly.
+// CBCTALIGN_REGIONAL=0|1 overrides the default for every mode except auto.
+bool regionalRefinementEnabled(const QString& initializationMode)
+{
+    if (initializationMode == "auto")
+        return true;
+    const bool byDefault = (initializationMode == "multilandmark");
+    return environmentFlag("CBCTALIGN_REGIONAL", byDefault);
+}
+
+StableRegionMask::Parameters stableMaskParametersFromEnvironment()
+{
+    StableRegionMask::Parameters p;
+    const QString region = qEnvironmentVariable("CBCTALIGN_STABLE_REGION").trimmed();
+    if (!region.isEmpty()) p.region = region;
+
+    bool ok = false;
+    const double radius = qEnvironmentVariable("CBCTALIGN_STABLE_RADIUS_MM").toDouble(&ok);
+    if (ok && radius > 0.0) p.radiusMm = radius;
+    return p;
+}
+
+RigidRegistration::Parameters fineRegistrationParameters(
+    const RigidRegistration::Parameters& base,
+    const Eigen::Matrix4d& coarseTransform)
+{
+    auto p = base;
+    p.initMethod = RigidRegistration::InitMethod::MultiLandmark;
+    p.initialTransform = coarseTransform;
+    p.initialTranslation = Eigen::Vector3d::Zero();
+    p.numberOfHistogramBins = std::max(64, base.numberOfHistogramBins);
+    p.samplingPercentage = std::max(0.50, base.samplingPercentage);
+    p.maxIterations = std::min(150, std::max(80, base.maxIterations));
+    p.maxStepLength = std::min(0.5, base.maxStepLength);
+    p.minStepLength = std::min(0.0005, base.minStepLength);
+    p.shrinkFactors = {2, 1};
+    p.smoothingSigmas = {1.0, 0.0};
+    // The explicit stable mask supplied to align() replaces the generic air mask.
+    p.useFixedImageMask = false;
+    return p;
 }
 
 QRect contentBoundingRect(const QImage& input, int threshold = 8)
@@ -502,9 +575,15 @@ bool PipelineManager::registerVolumes()
     Logger::instance().info(QString("Registration: reference = %1").arg(m_volumes[0]->getName()));
 
     m_initializationMode =
-        qEnvironmentVariable("CBCTALIGN_INIT").trimmed().toLower() == "geometry"
-            ? "geometry"
-            : "landmark";
+        qEnvironmentVariable("CBCTALIGN_INIT", "multilandmark").trimmed().toLower();
+    if (!QStringList{"multilandmark", "auto", "geometry", "ans"}
+             .contains(m_initializationMode)) {
+        Logger::instance().error(QString(
+            "[R3] Unknown CBCTALIGN_INIT='%1' (multilandmark|auto|geometry|ans)")
+            .arg(m_initializationMode));
+        return false;
+    }
+    m_lmqcLoaded = false;
     Logger::instance().info(
         QString("[R3] Initialization mode: %1").arg(m_initializationMode)
     );
@@ -520,7 +599,38 @@ bool PipelineManager::registerVolumes()
 
     m_alignedVolumes.clear();
     m_alignedVolumes.push_back(m_volumes[0]);
-    m_registrationResults.clear();  
+    m_registrationResults.clear();
+
+    const auto baseRegistrationParams = m_registration.getParameters();
+    const bool useRegionalRefinement =
+        regionalRefinementEnabled(m_initializationMode);
+    Logger::instance().info(
+        QString("[REGIONAL] stable-region refinement: %1 (mode=%2)")
+            .arg(useRegionalRefinement ? "on" : "off")
+            .arg(m_initializationMode));
+    // auto mode: never fall back to a whole-FOV (graft-containing) final transform
+    const bool stableRegionRequired = (m_initializationMode == "auto");
+
+    StableRegionMask::Parameters stableParams;
+    stableParams.region = "auto";
+    stableParams.radiusMm = 16.0;
+    StableRegionMask::Result stableMask;
+    if (useRegionalRefinement) {
+        if (m_initializationMode != "auto" &&
+            (m_allTimepointLandmarks.empty() ||
+             m_allTimepointLandmarks[0].empty())) {
+            Logger::instance().warning(
+                "[STABLE-ROI] No T0 landmarks available; regional refinement disabled");
+        } else {
+            stableMask = buildStableRegion(stableParams);
+            if (!stableMask.success) {
+                Logger::instance().warning(
+                    QString("[STABLE-ROI] %1").arg(stableMask.errorMessage));
+                if (stableRegionRequired)
+                    return false;
+            }
+        }
+    }
 
     for (size_t i = 1; i < m_volumes.size(); ++i) {
         emit progressUpdated(static_cast<int>(i * 100 / m_volumes.size()),
@@ -534,38 +644,143 @@ bool PipelineManager::registerVolumes()
             .arg(tiOrigin.x(), 0, 'f', 2).arg(tiOrigin.y(), 0, 'f', 2).arg(tiOrigin.z(), 0, 'f', 2));
 
 
-        const Landmark* ansT0Landmark =
-            (!m_allTimepointLandmarks.empty())
-                ? findAnsLandmark(m_allTimepointLandmarks[0])
-                : nullptr;
-        const Landmark* ansTiLandmark =
-            (i < m_allTimepointLandmarks.size())
-                ? findAnsLandmark(m_allTimepointLandmarks[i])
-                : nullptr;
+        auto params = baseRegistrationParams;
+        params.initialTranslation = Eigen::Vector3d::Zero();
+        params.initialTransform = Eigen::Matrix4d::Identity();
 
-        if (!ansT0Landmark || !ansTiLandmark) {
-            Logger::instance().error(
-                QString("[R3] ANS introuvable par nom dans T0 ou T%1").arg(i)
-            );
-            return false;
-        }
-
-        const Eigen::Vector3d rawAnsDelta =
-            ansTiLandmark->position - ansT0Landmark->position;
-
-        auto params = m_registration.getParameters();
-        if (m_initializationMode == "geometry") {
+        if (m_initializationMode == "auto") {
+            if (!autoInitialize(i, params))
+                return false;
+        } else if (m_initializationMode == "geometry") {
             params.initMethod = RigidRegistration::InitMethod::Geometry;
-            params.initialTranslation = Eigen::Vector3d::Zero();
-        } else {
+            Logger::instance().info(
+                QString("[R4] T0->T%1: geometry initialization").arg(i));
+        } else if (m_initializationMode == "ans") {
+            const Landmark* ansT0Landmark =
+                (!m_allTimepointLandmarks.empty())
+                    ? findAnsLandmark(m_allTimepointLandmarks[0]) : nullptr;
+            const Landmark* ansTiLandmark =
+                (i < m_allTimepointLandmarks.size())
+                    ? findAnsLandmark(m_allTimepointLandmarks[i]) : nullptr;
+
+            if (!ansT0Landmark || !ansTiLandmark) {
+                Logger::instance().error(
+                    QString("[R4] Legacy ANS initialization requested, but ANS is missing for T%1")
+                        .arg(i));
+                return false;
+            }
+
             params.initMethod = RigidRegistration::InitMethod::Landmark;
-            params.initialTranslation = rawAnsDelta;
+            params.initialTranslation =
+                ansTiLandmark->position - ansT0Landmark->position;
+            Logger::instance().info(
+                QString("[R4] T0->T%1: legacy ANS-only initialization").arg(i));
+        } else {
+            if (m_allTimepointLandmarks.empty() ||
+                i >= m_allTimepointLandmarks.size()) {
+                Logger::instance().error(
+                    QString("[R4] Multi-landmark initialization requires landmarks for T0 and T%1")
+                        .arg(i));
+                return false;
+            }
+
+            LandmarkRigidInitializer::Parameters initParams;
+            initParams.minLandmarks = 3;
+            initParams.minConfidence = 0.0;
+            initParams.useConfidenceWeights = true;
+
+            const auto init = LandmarkRigidInitializer::estimateFixedToMoving(
+                m_allTimepointLandmarks[0],
+                m_allTimepointLandmarks[i],
+                initParams);
+
+            if (!init.success) {
+                Logger::instance().error(
+                    QString("[R4] Multi-landmark initialization failed T0->T%1: %2")
+                        .arg(i).arg(init.errorMessage));
+                return false;
+            }
+
+            params.initMethod = RigidRegistration::InitMethod::MultiLandmark;
+            params.initialTransform = init.transformFixedToMoving;
+            Logger::instance().info(
+                QString("[R4] T0->T%1: multi-landmark init with %2 points [%3], RMS=%4 mm")
+                    .arg(i)
+                    .arg(init.matchedCount)
+                    .arg(init.usedLandmarks.join(","))
+                    .arg(init.weightedRmsMm, 0, 'f', 3));
         }
         m_registration.setParameters(params);
 
         QElapsedTimer pairTimer;
         pairTimer.start();
-        auto result = m_registration.align(*m_volumes[0], *m_volumes[i]);
+
+        // Stage 1: coarse rigid registration. The full/common anatomy is used
+        // only to obtain a robust basin of convergence.
+        auto coarseResult = m_registration.align(*m_volumes[0], *m_volumes[i]);
+        auto result = coarseResult;
+
+        // Stage 2: regional voxel-based refinement. Only stable anatomy in T0
+        // participates in the similarity metric, so the graft/regeneration site
+        // cannot pull the registration toward biological change.
+        if (coarseResult.converged && useRegionalRefinement && stableMask.success) {
+            Logger::instance().info(QString(
+                "[REGIONAL] T0->T%1 fine rigid refinement on %2 [%3]")
+                .arg(i)
+                .arg(stableMask.selectedRegion)
+                .arg(stableMask.usedLandmarks.join(",")));
+
+            int pairStableVoxels = 0;
+            auto pairStableMask = pairStableSupport(
+                i, stableMask.mask, coarseResult.transform, &pairStableVoxels);
+
+            if (!pairStableMask || pairStableVoxels < stableParams.minMaskVoxels) {
+                Logger::instance().warning(QString(
+                    "[REGIONAL] T0->T%1 insufficient common stable support: %2 voxels")
+                    .arg(i).arg(pairStableVoxels));
+                if (stableRegionRequired) {
+                    m_registration.setParameters(baseRegistrationParams);
+                    return false;
+                }
+            } else {
+                Logger::instance().info(QString(
+                    "[REGIONAL] T0->T%1 common stable support=%2 voxels")
+                    .arg(i).arg(pairStableVoxels));
+
+                auto fineParams = fineRegistrationParameters(
+                    baseRegistrationParams, coarseResult.transform);
+                m_registration.setParameters(fineParams);
+                auto fineResult = m_registration.align(
+                    *m_volumes[0], *m_volumes[i], pairStableMask);
+
+                if (fineResult.converged) {
+                result = fineResult;
+                if (m_initializationMode == "auto" &&
+                    !registrationQc(i, baseRegistrationParams, coarseResult, fineResult,
+                                    pairStableMask, fineParams)) {
+                    m_registration.setParameters(baseRegistrationParams);
+                    return false;
+                }
+                Logger::instance().info(QString(
+                    "[REGIONAL] T0->T%1 accepted: coarse=%2 fine=%3")
+                    .arg(i)
+                    .arg(coarseResult.finalMetric, 0, 'f', 6)
+                    .arg(fineResult.finalMetric, 0, 'f', 6));
+                } else {
+                    Logger::instance().warning(QString(
+                        "[REGIONAL] T0->T%1 fine refinement failed; keeping coarse transform (%2)")
+                        .arg(i).arg(fineResult.errorMessage));
+                    if (stableRegionRequired) {
+                        m_registration.setParameters(baseRegistrationParams);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Restore base parameters so the next pair starts from the intended
+        // coarse configuration instead of inheriting fine-stage settings.
+        m_registration.setParameters(baseRegistrationParams);
 
         if (result.converged) {
             m_registrationResults.push_back(result); 
@@ -664,12 +879,19 @@ bool PipelineManager::detectLandmarks()
 
 
     if (m_landmarks.size() >= 2) {
-        Logger::instance().info("=== Ecarts landmarks post-registration ===");
-        size_t n = std::min(m_landmarks[0].size(), m_landmarks[1].size());
-        for (size_t j = 0; j < n; ++j) {
-            double dist = (m_landmarks[0][j].position - m_landmarks[1][j].position).norm();
-            Logger::instance().info(QString("  %1: dT0-T1 = %2 mm %3")
-                .arg(m_landmarks[0][j].name)
+        Logger::instance().info("=== Ecarts landmarks post-registration (matched by canonical ID) ===");
+        QMap<QString, const Landmark*> t1ById;
+        for (const auto& lm : m_landmarks[1])
+            t1ById[LandmarkRigidInitializer::canonicalId(lm)] = &lm;
+
+        for (const auto& lm0 : m_landmarks[0]) {
+            const QString id = LandmarkRigidInitializer::canonicalId(lm0);
+            if (!t1ById.contains(id))
+                continue;
+            const double dist = (lm0.position - t1ById[id]->position).norm();
+            Logger::instance().info(QString("  %1 [%2]: dT0-T1 = %3 mm %4")
+                .arg(lm0.name)
+                .arg(id)
                 .arg(dist, 0, 'f', 2)
                 .arg(dist < 2.0 ? "OK" : dist < 5.0 ? "WARN" : "FAIL"));
         }
@@ -1314,15 +1536,19 @@ bool PipelineManager::saveRegistrationSummaryCsv(const QString& outputDir)
     }
 
     QTextStream out(&file);
-    out << "init_mode,pair,converged,raw_ans_mm,aligned_ans_mm,final_objective,iterations,time_s\n";
+    out << "init_mode,pair,converged,regional_refinement,stable_region,stable_mask_voxels,raw_ans_mm,aligned_ans_mm,coarse_objective,final_objective,iterations,time_s\n";
 
     for (const auto& report : m_registrationReports) {
         out
             << m_initializationMode << ','
             << QString("T0_T%1").arg(report.timepoint) << ','
             << (report.converged ? 1 : 0) << ','
+            << (report.regionalRefinement ? 1 : 0) << ','
+            << report.stableRegion << ','
+            << report.stableMaskVoxels << ','
             << QString::number(report.deltaLandmarkRaw, 'f', 6) << ','
             << QString::number(report.deltaLandmark, 'f', 6) << ','
+            << QString::number(report.coarseMetric, 'f', 8) << ','
             << QString::number(report.finalMetric, 'f', 8) << ','
             << report.iterations << ','
             << QString::number(report.elapsedMs / 1000.0, 'f', 6)
@@ -1448,30 +1674,40 @@ const auto bbox =
 
 
     if (m_landmarks.size() >= 2 && !m_registrationResults.empty()) {
-        Logger::instance().info("=== V7: Metriques landmark POST-registration (point fixe T0) ===");
-        for (size_t i = 1; i < m_landmarks.size() && (i-1) < m_registrationResults.size(); ++i) {
-            if (m_landmarks[i].empty() || m_landmarks[0].empty()) continue;
-            const Eigen::Matrix4d& tf = m_registrationResults[i-1].transform;
+        Logger::instance().info(
+            "=== V8: Metriques landmark POST-registration (matching canonical ID) ===");
+        const auto fixedById = landmarksByCanonicalId(m_landmarks[0]);
 
-            for (size_t j = 0; j < std::min(m_landmarks[0].size(), m_landmarks[i].size()); ++j) {
-                Eigen::Vector3d ans_T0 = m_landmarks[0][j].position;
-                Eigen::Vector3d ans_Ti = m_landmarks[i][j].position;
+        for (size_t i = 1;
+             i < m_landmarks.size() && (i - 1) < m_registrationResults.size();
+             ++i) {
+            if (m_landmarks[i].empty() || fixedById.isEmpty()) continue;
 
-                Eigen::Vector4d p4(ans_Ti.x(), ans_Ti.y(), ans_Ti.z(), 1.0);
-                Eigen::Vector4d p4_aligned = tf.inverse() * p4;
-                Eigen::Vector3d ans_Ti_aligned(p4_aligned[0], p4_aligned[1], p4_aligned[2]);
+            const auto movingById = landmarksByCanonicalId(m_landmarks[i]);
+            const Eigen::Matrix4d& tf = m_registrationResults[i - 1].transform;
 
-                double distRaw = (ans_T0 - ans_Ti).norm();
-                double distAligned = (ans_T0 - ans_Ti_aligned).norm();
-                if (m_landmarks[0][j].name == "ANS" ||
-    m_landmarks[0][j].abbreviation == "AN")
-{
-    m_lastAlignedDeltaP = distAligned;
-}
-  
+            for (auto it = fixedById.constBegin(); it != fixedById.constEnd(); ++it) {
+                if (!movingById.contains(it.key())) continue;
 
-                Logger::instance().info(QString("  %1: dT0-T%2 raw=%3mm  aligned=%4mm %5")
-                    .arg(m_landmarks[0][j].name)
+                const Landmark* lm0 = it.value();
+                const Landmark* lmi = movingById.value(it.key());
+                const Eigen::Vector3d pT0 = lm0->position;
+                const Eigen::Vector3d pTi = lmi->position;
+
+                Eigen::Vector4d p4(pTi.x(), pTi.y(), pTi.z(), 1.0);
+                Eigen::Vector4d p4Aligned = tf.inverse() * p4;
+                Eigen::Vector3d pTiAligned(
+                    p4Aligned[0], p4Aligned[1], p4Aligned[2]);
+
+                const double distRaw = (pT0 - pTi).norm();
+                const double distAligned = (pT0 - pTiAligned).norm();
+
+                if (it.key() == "ANS")
+                    m_lastAlignedDeltaP = distAligned;
+
+                Logger::instance().info(QString(
+                    "  %1: dT0-T%2 raw=%3mm aligned=%4mm %5")
+                    .arg(it.key())
                     .arg(i)
                     .arg(distRaw, 0, 'f', 2)
                     .arg(distAligned, 0, 'f', 2)
@@ -1480,12 +1716,16 @@ const auto bbox =
             }
         }
     } else if (m_landmarks.size() >= 2) {
-        Logger::instance().info("=== Metriques landmark (point fixe T0) ===");
-        size_t n = std::min(m_landmarks[0].size(), m_landmarks[1].size());
-        for (size_t j = 0; j < n; ++j) {
-            double dist = (m_landmarks[0][j].position - m_landmarks[1][j].position).norm();
+        Logger::instance().info(
+            "=== Metriques landmark brutes (matching canonical ID) ===");
+        const auto fixedById = landmarksByCanonicalId(m_landmarks[0]);
+        const auto movingById = landmarksByCanonicalId(m_landmarks[1]);
+        for (auto it = fixedById.constBegin(); it != fixedById.constEnd(); ++it) {
+            if (!movingById.contains(it.key())) continue;
+            const double dist =
+                (it.value()->position - movingById.value(it.key())->position).norm();
             Logger::instance().info(QString("  %1: dT0-T1 = %2 mm %3")
-                .arg(m_landmarks[0][j].name)
+                .arg(it.key())
                 .arg(dist, 0, 'f', 2)
                 .arg(dist < 2.0 ? "OK" : dist < 5.0 ? "WARN" : "FAIL"));
         }
@@ -1506,9 +1746,15 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
     m_cancelled = false;
     resetTimings();
     m_initializationMode =
-        qEnvironmentVariable("CBCTALIGN_INIT").trimmed().toLower() == "geometry"
-            ? "geometry"
-            : "landmark";
+        qEnvironmentVariable("CBCTALIGN_INIT", "multilandmark").trimmed().toLower();
+    if (!QStringList{"multilandmark", "auto", "geometry", "ans"}
+             .contains(m_initializationMode)) {
+        Logger::instance().error(QString(
+            "[R3] Unknown CBCTALIGN_INIT='%1' (multilandmark|auto|geometry|ans)")
+            .arg(m_initializationMode));
+        return false;
+    }
+    m_lmqcLoaded = false;
     Logger::instance().info(
         QString("[R3] Initialization mode: %1").arg(m_initializationMode)
     );
@@ -1521,7 +1767,7 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
         Logger::instance().error("Au moins 2 volumes requis pour le recalage");
         return false;
     }
-    if (m_allTimepointLandmarks.empty()) {
+    if (m_initializationMode != "auto" && m_allTimepointLandmarks.empty()) {
         Logger::instance().error("Aucun landmark charge (faire l'etape 2 d'abord)");
         return false;
     }
@@ -1543,10 +1789,34 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
     m_alignedVolumes.push_back(m_volumes[0]);
     m_registrationResults.clear();
 
+    const auto baseRegistrationParams = m_registration.getParameters();
+    const bool useRegionalRefinement =
+        regionalRefinementEnabled(m_initializationMode);
+    Logger::instance().info(
+        QString("[REGIONAL] stable-region refinement: %1 (mode=%2)")
+            .arg(useRegionalRefinement ? "on" : "off")
+            .arg(m_initializationMode));
+    // auto mode: never fall back to a whole-FOV (graft-containing) final transform
+    const bool stableRegionRequired = (m_initializationMode == "auto");
+
+    StableRegionMask::Parameters stableParams;
+    stableParams.region = "auto";
+    stableParams.radiusMm = 16.0;
+    StableRegionMask::Result stableMask;
+    if (useRegionalRefinement) {
+        stableMask = buildStableRegion(stableParams);
+        if (!stableMask.success) {
+            Logger::instance().warning(
+                QString("[STABLE-ROI] %1").arg(stableMask.errorMessage));
+            if (stableRegionRequired)
+                return false;
+        }
+    }
+
     for (size_t i = 1; i < m_volumes.size(); ++i) {
         emit progressUpdated(static_cast<int>(i * 100 / m_volumes.size()),
                              QString("Registration T%1 -> T0...").arg(i));
-        if (i >= m_allTimepointLandmarks.size()) {
+        if (m_initializationMode != "auto" && i >= m_allTimepointLandmarks.size()) {
             Logger::instance().error(
                 QString("[R3] Landmarks manquants pour T%1").arg(i)
             );
@@ -1554,51 +1824,137 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
         }
 
         const Landmark* ansT0Landmark =
-            findAnsLandmark(m_allTimepointLandmarks[0]);
+            (!m_allTimepointLandmarks.empty())
+                ? findAnsLandmark(m_allTimepointLandmarks[0]) : nullptr;
         const Landmark* ansTiLandmark =
-            findAnsLandmark(m_allTimepointLandmarks[i]);
+            (i < m_allTimepointLandmarks.size())
+                ? findAnsLandmark(m_allTimepointLandmarks[i]) : nullptr;
 
-        if (!ansT0Landmark || !ansTiLandmark) {
-            Logger::instance().error(
-                QString("[R3] ANS introuvable par nom dans T0 ou T%1").arg(i)
-            );
-            return false;
+        const bool hasAns = ansT0Landmark && ansTiLandmark;
+        Eigen::Vector3d ans_T0 = Eigen::Vector3d::Zero();
+        Eigen::Vector3d ans_Ti = Eigen::Vector3d::Zero();
+        Eigen::Vector3d rawAnsDelta = Eigen::Vector3d::Zero();
+        if (hasAns) {
+            ans_T0 = ansT0Landmark->position;
+            ans_Ti = ansTiLandmark->position;
+            rawAnsDelta = ans_Ti - ans_T0;
         }
+        auto params = baseRegistrationParams;
+        params.initialTranslation = Eigen::Vector3d::Zero();
+        params.initialTransform = Eigen::Matrix4d::Identity();
 
-        const Eigen::Vector3d ans_T0 = ansT0Landmark->position;
-        const Eigen::Vector3d ans_Ti = ansTiLandmark->position;
-        const Eigen::Vector3d rawAnsDelta = ans_Ti - ans_T0;
-
-        auto params = m_registration.getParameters();
-        if (m_initializationMode == "geometry") {
+        if (m_initializationMode == "auto") {
+            if (!autoInitialize(i, params))
+                return false;
+        } else if (m_initializationMode == "geometry") {
             params.initMethod = RigidRegistration::InitMethod::Geometry;
-            params.initialTranslation = Eigen::Vector3d::Zero();
             Logger::instance().info(
-                QString("[R3] T0->T%1: geometry initialization")
-                    .arg(i)
-            );
-        } else {
+                QString("[R4] T0->T%1: geometry initialization").arg(i));
+        } else if (m_initializationMode == "ans") {
+            if (!hasAns) {
+                Logger::instance().error(
+                    QString("[R4] Legacy ANS initialization requested, but ANS is missing for T%1")
+                        .arg(i));
+                return false;
+            }
             params.initMethod = RigidRegistration::InitMethod::Landmark;
             params.initialTranslation = rawAnsDelta;
             Logger::instance().info(
-                QString("[R3] T0->T%1: ANS initialization [%2,%3,%4] mm")
+                QString("[R4] T0->T%1: legacy ANS-only initialization").arg(i));
+        } else {
+            LandmarkRigidInitializer::Parameters initParams;
+            initParams.minLandmarks = 3;
+            initParams.minConfidence = 0.0;
+            initParams.useConfidenceWeights = true;
+
+            const auto init = LandmarkRigidInitializer::estimateFixedToMoving(
+                m_allTimepointLandmarks[0],
+                m_allTimepointLandmarks[i],
+                initParams);
+
+            if (!init.success) {
+                Logger::instance().error(
+                    QString("[R4] Multi-landmark initialization failed T0->T%1: %2")
+                        .arg(i).arg(init.errorMessage));
+                return false;
+            }
+
+            params.initMethod = RigidRegistration::InitMethod::MultiLandmark;
+            params.initialTransform = init.transformFixedToMoving;
+            Logger::instance().info(
+                QString("[R4] T0->T%1: multi-landmark init with %2 points [%3], RMS=%4 mm")
                     .arg(i)
-                    .arg(rawAnsDelta.x(), 0, 'f', 2)
-                    .arg(rawAnsDelta.y(), 0, 'f', 2)
-                    .arg(rawAnsDelta.z(), 0, 'f', 2)
-            );
+                    .arg(init.matchedCount)
+                    .arg(init.usedLandmarks.join(","))
+                    .arg(init.weightedRmsMm, 0, 'f', 3));
         }
         m_registration.setParameters(params);
 
         timer.restart();
-        auto result = m_registration.align(*m_volumes[0], *m_volumes[i]);
+        auto coarseResult = m_registration.align(*m_volumes[0], *m_volumes[i]);
+        auto result = coarseResult;
+        bool regionalUsed = false;
+        int pairStableVoxelsUsed = 0;
+
+        if (coarseResult.converged && useRegionalRefinement && stableMask.success) {
+            Logger::instance().info(QString(
+                "[REGIONAL] T0->T%1 fine rigid refinement on %2 [%3]")
+                .arg(i)
+                .arg(stableMask.selectedRegion)
+                .arg(stableMask.usedLandmarks.join(",")));
+
+            int pairStableVoxels = 0;
+            auto pairStableMask = pairStableSupport(
+                i, stableMask.mask, coarseResult.transform, &pairStableVoxels);
+
+            if (!pairStableMask || pairStableVoxels < stableParams.minMaskVoxels) {
+                Logger::instance().warning(QString(
+                    "[REGIONAL] T0->T%1 insufficient common stable support: %2 voxels")
+                    .arg(i).arg(pairStableVoxels));
+                if (stableRegionRequired) {
+                    m_registration.setParameters(baseRegistrationParams);
+                    return false;
+                }
+            } else {
+                pairStableVoxelsUsed = pairStableVoxels;
+                auto fineParams = fineRegistrationParameters(
+                    baseRegistrationParams, coarseResult.transform);
+                m_registration.setParameters(fineParams);
+                auto fineResult = m_registration.align(
+                    *m_volumes[0], *m_volumes[i], pairStableMask);
+
+                if (fineResult.converged) {
+                    result = fineResult;
+                    regionalUsed = true;
+                    if (m_initializationMode == "auto" &&
+                        !registrationQc(i, baseRegistrationParams, coarseResult, fineResult,
+                                        pairStableMask, fineParams)) {
+                        m_registration.setParameters(baseRegistrationParams);
+                        return false;
+                    }
+                } else {
+                    Logger::instance().warning(QString(
+                        "[REGIONAL] T0->T%1 refinement failed; keeping coarse transform: %2")
+                        .arg(i).arg(fineResult.errorMessage));
+                    if (stableRegionRequired) {
+                        m_registration.setParameters(baseRegistrationParams);
+                        return false;
+                    }
+                }
+            }
+        }
+        m_registration.setParameters(baseRegistrationParams);
 
         RegistrationReport rep;
         rep.timepoint = static_cast<int>(i);
         rep.converged = result.converged;
+        rep.coarseMetric = coarseResult.finalMetric;
         rep.finalMetric = result.finalMetric;
         rep.iterations = result.iterations;
-        rep.deltaLandmarkRaw = rawAnsDelta.norm();   
+        rep.regionalRefinement = regionalUsed;
+        rep.stableRegion = stableMask.success ? stableMask.selectedRegion : "none";
+        rep.stableMaskVoxels = pairStableVoxelsUsed;
+        rep.deltaLandmarkRaw = hasAns ? rawAnsDelta.norm() : -1.0;
 
         if (result.converged) {
             m_registrationResults.push_back(result);
@@ -1608,18 +1964,54 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
             m_alignedVolumes.push_back(aligned);
 
 
-            Eigen::Vector4d p4(ans_Ti.x(), ans_Ti.y(), ans_Ti.z(), 1.0);
-            Eigen::Vector4d p4a = result.transform.inverse() * p4;
-            Eigen::Vector3d ans_Ti_aligned(p4a[0], p4a[1], p4a[2]);
-            rep.deltaLandmark = (ans_T0 - ans_Ti_aligned).norm();
+            if (hasAns) {
+                Eigen::Vector4d p4(ans_Ti.x(), ans_Ti.y(), ans_Ti.z(), 1.0);
+                Eigen::Vector4d p4a = result.transform.inverse() * p4;
+                Eigen::Vector3d ans_Ti_aligned(p4a[0], p4a[1], p4a[2]);
+                rep.deltaLandmark = (ans_T0 - ans_Ti_aligned).norm();
 
-            Logger::instance().info(
-                QString("  T%1: dANS raw=%2mm aligned=%3mm MI=%4 %5")
-                    .arg(i)
-                    .arg(rep.deltaLandmarkRaw, 0, 'f', 2)
-                    .arg(rep.deltaLandmark, 0, 'f', 2)
-                    .arg(rep.finalMetric, 0, 'f', 4)
-                    .arg(rep.deltaLandmark < deltaThresholdMm ? "OK" : "WARN"));
+                Logger::instance().info(
+                    QString("  T%1: dANS raw=%2mm aligned=%3mm MI=%4 %5")
+                        .arg(i)
+                        .arg(rep.deltaLandmarkRaw, 0, 'f', 2)
+                        .arg(rep.deltaLandmark, 0, 'f', 2)
+                        .arg(rep.finalMetric, 0, 'f', 4)
+                        .arg(rep.deltaLandmark < deltaThresholdMm ? "OK" : "WARN"));
+            } else {
+                rep.deltaLandmark = -1.0;
+                Logger::instance().info(
+                    QString("  T%1: ANS unavailable; MI=%2 (multi-landmark registration still valid)")
+                        .arg(i).arg(rep.finalMetric, 0, 'f', 4));
+            }
+
+            // Residual at every landmark present in both T0 and Ti, after
+            // registration. In "ans" mode only ANS seeds the transform, so the
+            // other landmarks are targets withheld from initialization.
+            if (!m_allTimepointLandmarks.empty() && i < m_allTimepointLandmarks.size()) {
+                const auto t0ById = landmarksByCanonicalId(m_allTimepointLandmarks[0]);
+                const auto tiById = landmarksByCanonicalId(m_allTimepointLandmarks[i]);
+                const Eigen::Matrix4d fixedFromMoving = result.transform.inverse();
+                for (auto it = t0ById.constBegin(); it != t0ById.constEnd(); ++it) {
+                    const QString id = it.key();
+                    if (!tiById.contains(id)) continue;
+                    const Eigen::Vector3d p0 = it.value()->position;
+                    const Eigen::Vector3d pi = tiById.value(id)->position;
+                    const Eigen::Vector4d q =
+                        fixedFromMoving * Eigen::Vector4d(pi.x(), pi.y(), pi.z(), 1.0);
+                    const double rawMm = (pi - p0).norm();
+                    const double residualMm = (p0 - q.head<3>()).norm();
+                    const bool initAnchor = (m_initializationMode == "ans" && id == "ANS");
+                    Logger::instance().info(
+                        QString("[TRE] mode=%1 pair=T0_T%2 landmark=%3 raw_mm=%4 "
+                                "residual_mm=%5 init_anchor=%6")
+                            .arg(m_initializationMode)
+                            .arg(i)
+                            .arg(id)
+                            .arg(rawMm, 0, 'f', 6)
+                            .arg(residualMm, 0, 'f', 6)
+                            .arg(initAnchor ? "yes" : "no"));
+                }
+            }
         } else {
             rep.deltaLandmark = -1.0;  
             Logger::instance().error(QString("Echec registration T%1").arg(i));
@@ -1643,6 +2035,18 @@ bool PipelineManager::runRegistrationOnly(const QString& /*refLandmark*/,
     );
     QDir().mkpath(registrationOutputDir);
     saveRegistrationSummaryCsv(registrationOutputDir);
+
+    // Optional: write the registered volumes (baseline grid) for figures and
+    // offline evaluation. Does not change the registration.
+    const QString alignedDir = qEnvironmentVariable("CBCTALIGN_SAVE_ALIGNED").trimmed();
+    if (!alignedDir.isEmpty()) {
+        QDir().mkpath(alignedDir);
+        for (size_t k = 0; k < m_alignedVolumes.size(); ++k) {
+            const QString path = QDir(alignedDir).filePath(QString("T%1_aligned.nii.gz").arg(k));
+            if (m_alignedVolumes[k] && m_alignedVolumes[k]->saveToNIfTI(path))
+                Logger::instance().info(QString("[SAVE] %1").arg(path));
+        }
+    }
 
     Logger::instance().info("========== REGISTRATION ONLY TERMINE ==========");
     emit pipelineFinished(true);
